@@ -7,6 +7,8 @@
 
 PaperCrow 让你和科研 Agent 共用一座 Zotero 书架。你和 Agent 留在白板前，纸鸦去书架间翻找，带回几行原文、一张图，偶尔还有一条谁都没想到的线索。
 
+**[下载 PaperCrow 0.6.0 · Windows x64](https://github.com/SekiroYoumu/PaperCrow/releases/download/v0.6.0/PaperCrow-0.6.0.9-win64.xpi)**　·　[安装图解](START_HERE.md)　·　[设置与授权](docs/options.md)　·　[给 Agent 的一页纸](docs/agent.md)　·　[MCP 用法](USAGE.md)
+
 ## 校门口的那棵树
 
 作为一名练习时长两年半的 birder，我每天都能在学校门口看到乌鸦。清早，它们飞去山里觅食。到了傍晚，又成群结队地回来，落在校门口的大树上过夜。
