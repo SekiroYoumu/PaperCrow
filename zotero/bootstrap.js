@@ -2087,15 +2087,22 @@ function compatibleForm(form, status, settings, resetAuto) {
   const feedback = small(row, testHint);
   feedback.id = "pc-test-result";
   feedback.setAttribute("role", "status");
-  key.oninput = () => {
+  function clearFeedback() {
     feedback.textContent = testHint;
     delete feedback.dataset.tone;
-  };
+  }
+  key.oninput = clearFeedback;
 
-  return { config, probe, key };
+  return { config, probe, key, clearFeedback };
 }
 function settingsPage(panel, status, first) {
   const settings = view.settings;
+  let revision = 0;
+  function edited() {
+    revision++;
+    status.textContent = "";
+    delete status.dataset.tone;
+  }
   if (first) small(panel, "选一篇论文，纸鸦会在条目右侧显示摘录和出处。");
   const parser = choice(panel, "PDF 解析", "parser", settings.parser, [
     ["embedded", "本机提取文字"],
@@ -2128,6 +2135,7 @@ function settingsPage(panel, status, first) {
   const ds = keyField(ai, "DeepSeek", "deepseek");
   const custom = el(ai, "div");
   const compat = compatibleForm(custom, status, settings, () => {
+    edited();
     if (auto) auto.checked = false;
     manual.checked = false;
     updateConsent();
@@ -2153,6 +2161,7 @@ function settingsPage(panel, status, first) {
   }
   manual.onchange = updateConsent;
   if (auto) auto.onchange = updateConsent;
+  for (const key of [miner, ds, compat.key]) key.addEventListener("input", edited);
   let known, loading;
   function refreshKeys() {
     if (!loading)
@@ -2168,7 +2177,7 @@ function settingsPage(panel, status, first) {
         })
         .catch((e) => {
           loading = null;
-          status.textContent = e.message;
+          if (!cloud.hidden || !ds.parentElement.hidden) status.textContent = e.message;
         });
     return loading;
   }
@@ -2189,12 +2198,16 @@ function settingsPage(panel, status, first) {
     custom.hidden = last !== "compatible";
     if (ds.parentElement.hidden) ds.value = "";
     else refreshKeys();
-    if (custom.hidden) compat.key.value = "";
-    else compat.probe();
+    if (custom.hidden) {
+      compat.key.value = "";
+      compat.clearFeedback();
+    } else compat.probe();
     updateConsent();
   }
-  model.onchange = change;
-  parser.onchange = change;
+  model.onchange = parser.onchange = () => {
+    edited();
+    change();
+  };
 
   change();
   const row = el(panel, "div", "", "margin-top:16px;display:flex;justify-content:flex-end;");
@@ -2202,6 +2215,9 @@ function settingsPage(panel, status, first) {
     row,
     first ? "开始使用" : "保存设置",
     async () => {
+      // An early click can still be waiting for the first runtime extraction
+      // when the user changes provider or returns to local reading.
+      const attempt = revision;
       const selectedParser = parser.value;
       const reader = model.value !== "local";
       const customReader = model.value === "compatible";
@@ -2229,12 +2245,19 @@ function settingsPage(panel, status, first) {
             )
           )
             continue;
-          const result = await credentialPipe("compatible-probe", JSON.stringify(target));
+          let result;
+          try {
+            result = await credentialPipe("compatible-probe", JSON.stringify(target));
+          } catch (error) {
+            if (attempt !== revision) return;
+            throw error;
+          }
+          if (attempt !== revision) return;
           if (result === 17) continue;
           if (result !== 16) throw Error("无法检查此地址的密钥，请核对地址与凭据管理器。");
         } else {
           await refreshKeys();
-          if (!known) return;
+          if (attempt !== revision || !known) return;
           if (known[name]) continue;
         }
         status.textContent = "请填写 " + label + " API Key。";

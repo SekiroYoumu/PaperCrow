@@ -7,7 +7,7 @@
 
 PaperCrow 让你和科研 Agent 共用一座 Zotero 书架。你和 Agent 留在白板前，纸鸦去书架间翻找，带回几行原文、一张图，偶尔还有一条谁都没想到的线索。
 
-**[下载 PaperCrow 0.6.0 · Windows x64](https://github.com/SekiroYoumu/PaperCrow/releases/download/v0.6.0/PaperCrow-0.6.0.9-win64.xpi)**　·　[安装图解](START_HERE.md)　·　[设置与授权](docs/options.md)　·　[给 Agent 的一页纸](docs/agent.md)　·　[MCP 用法](USAGE.md)
+**[下载 PaperCrow 0.6.1 · Windows x64](https://github.com/SekiroYoumu/PaperCrow/releases/download/v0.6.1/PaperCrow-0.6.1-win64.xpi)**　·　[安装图解](START_HERE.md)　·　[设置与授权](docs/options.md)　·　[给 Agent 的一页纸](docs/agent.md)　·　[MCP 用法](USAGE.md)
 
 ## 校门口的那棵树
 
@@ -47,7 +47,7 @@ PaperCrow 想接下的，就是这句“我去翻篇文章”。
 
 ### 第一次接入
 
-**v0.6.0 · Windows 64 位组内试用**　[一页安装说明](START_HERE.md) · [条目侧栏实拍](assets/zotero-release.png)
+**v0.6.1 · Windows 64 位组内试用**　[一页安装说明](START_HERE.md) · [条目侧栏实拍](assets/zotero-release.png)
 
 1. **装上纸鸦。** 在 Zotero 的插件管理器中从文件安装随包的 `.xpi`，选好解析和阅读方式，点「开始使用」。
 2. **选一篇熟悉的论文。** 在个人文库中选中论文，点右侧的纸鸦图标。点卡片页码回到原文，或展开「附件与操作」打开第一页。

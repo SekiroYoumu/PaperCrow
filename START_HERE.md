@@ -1,10 +1,10 @@
 # 纸鸦 · 从一篇熟悉的论文开始
 
-**Windows 64 位 · Zotero 10 · v0.6.0**　安装包约 32 MB，首次展开请预留 150 MB。个人论文、解析和索引另计。无需安装 Python、下载模型或填写密钥。
+**Windows 64 位 · Zotero 10 · v0.6.1**　安装包约 32 MB，首次展开请预留 150 MB。个人论文、解析和索引另计。无需安装 Python、下载模型或填写密钥。
 
 ## 1　装上纸鸦
 
-[下载 Windows 安装包](https://github.com/SekiroYoumu/PaperCrow/releases/download/v0.6.0/PaperCrow-0.6.0.9-win64.xpi)。打开 Zotero 的「工具 → 插件」，点齿轮，选择「从文件安装插件」，选中 `PaperCrow-0.6.0.9-win64.xpi`。不用解压。保留 **本机提取文字** 和 **仅本机摘录**，点 **开始使用**。以后从「Zotero 设置 → PaperCrow → 解析与阅读」更改。
+[下载 Windows 安装包](https://github.com/SekiroYoumu/PaperCrow/releases/download/v0.6.1/PaperCrow-0.6.1-win64.xpi)。打开 Zotero 的「工具 → 插件」，点齿轮，选择「从文件安装插件」，选中 `PaperCrow-0.6.1-win64.xpi`。不用解压。保留 **本机提取文字** 和 **仅本机摘录**，点 **开始使用**。以后从「Zotero 设置 → PaperCrow → 解析与阅读」更改。
 
 ![首次安装](assets/setup-release.png)
 
@@ -38,7 +38,7 @@
 - **Codex、Claude Code、Claude Desktop、VS Code**　点 **授权并接入**。纸鸦会先备份已有客户端配置，再写入 MCP 连接。
 - **其他 Agent**　输入名称，或从 ACP Registry 选择。点 **授权并生成提示词**，再点 **复制连接提示词**，发给同一台电脑上的 Agent。它会先询问你是否同意接入。如果客户端需要手动配置，展开 **手动配置** 即可复制对应参数。
 
-保持 Zotero 开着，重开客户端或刷新 MCP 后，发出这句话。
+首次配对或从旧版升级后，重开客户端或刷新一次 MCP。以后可以先开 Agent，再开 Zotero。等纸鸦就绪，选中一篇论文，问它一句。
 
 > 我在 Zotero 里选中了这篇文章。请用 PaperCrow 把第一页打开给我看看。
 
