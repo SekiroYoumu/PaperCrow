@@ -1,52 +1,74 @@
+![远山、校门与暮色中飞回树梢的鸦群](assets/roost.svg)
+
 # PaperCrow · 纸鸦
 
-把 Zotero 里正在读的论文，递给身边的科研 Agent。下次打开这篇文章，还能看到当时的问题、结论和原文页码。
+**Send the crows. Keep thinking.**  
+让鸦群去读，让我们继续思考。
 
-**[下载 PaperCrow 0.6.0 · Windows x64](https://github.com/SekiroYoumu/PaperCrow/releases/download/v0.6.0/PaperCrow-0.6.0.9-win64.xpi)**　·　[安装图解](START_HERE.md)　·　[设置与授权](docs/options.md)　·　[给 Agent 的一页纸](docs/agent.md)　·　[MCP 用法](USAGE.md)
+PaperCrow 让你和科研 Agent 共用一座 Zotero 书架。你和 Agent 留在白板前，纸鸦去书架间翻找，带回几行原文、一张图，偶尔还有一条谁都没想到的线索。
 
-![Zotero 中的纸鸦侧栏，使用虚构论文演示](assets/zotero-release.png)
+## 校门口的那棵树
 
-## 从一篇熟悉的论文开始
+作为一名练习时长两年半的 birder，我每天都能在学校门口看到乌鸦。清早，它们飞去山里觅食。到了傍晚，又成群结队地回来，落在校门口的大树上过夜。
 
-1. 在 **Zotero 10 → 工具 → 插件** 点齿轮，选择「从文件安装插件」，选中下载的 `.xpi`。Windows 64 位安装包已带本机组件。
-2. 点「开始使用」，选一篇带 PDF 的个人文献。点右侧乌鸦图标看摘录，点页码回到论文。默认本机阅读可以直接用。
-3. 到 **设置 → PaperCrow → Agent 连接**，选择客户端和项目，勾选查阅范围。支持 Codex、Claude Code、Claude Desktop、VS Code 及其他本机 stdio MCP 客户端。保持 Zotero 开着，刷新客户端的 MCP 连接。
+给项目起名那天，和我一起讨论的 Agent 提议叫它 PaperCrow。我一下就想到了那棵树。
 
-试着问它一句。
+科研讨论里也有这样一棵树。有时是一块写满公式的白板，有时只是一个聊天窗口。我们刚把一个想法推到最有意思的地方，忽然想起，几个月前好像有人做过一个关键的对照。
 
-> 这两组样品的测试温度一样吗？把转速、温度和扭矩放在一起，带我回到原文。
+**“等一下，我去翻篇文章。”**
 
-想继续讨论另一篇，可以右键文献选择「把这篇文献叼给活跃的 Agent」。想留下一句话，可以告诉它「把这个问题和证据记在这篇论文的共读记录里」。
+等找齐附件、读完补充材料、核对了图注，聊天窗口里已经塞满了半篇论文。刚才那个念头走到哪儿了？
 
-## 阅读与授权
+PaperCrow 想接下的，就是这句“我去翻篇文章”。
 
-- **解析与阅读**　从本机提取文字起步。遇到扫描件和复杂表格，可以配置 MinerU。要生成 AI 卡片，可以选择 DeepSeek Flash 或 OpenAI 兼容接口。上传所选完整 PDF、发送选段建卡各有独立的「始终允许」选项，默认关闭。密钥保存在 Windows 凭据管理器。
-- **本地目录**　按分类和处理状态找论文。展开附件翻首页，核对正文、补充材料和译本。
-- **Agent 连接**　不同连接复用通用卡片，项目短笺分开保存。按连接管理委托阅读、联网和写入权限。同一连接下所有对话共用授权。Agent 可将查到的材料交给其自身的服务，接入前请核对客户端的数据使用方式。
-- **高级**　调整阅读字符上限、超时时间和学校 OpenURL。云解析和阅读模型可能按服务商规则计费。
+## 读过一次，以后都用得上
 
-本版在 Windows x64 和 Zotero 10 上试用。请从 [Releases](https://github.com/SekiroYoumu/PaperCrow/releases) 手动安装新版。模型从选段提炼结论，图号和实验条件应回到原文核对。
+我们把一篇论文放进 Zotero 时，通常知道该把它分到哪一类。很难预料的是，半年后，自己会因为什么想起它。
 
-## 本地构建
+第一次读，也许是为了它的结论。后来再翻开，想找的却是作者当初怎样问出了那个问题。
 
-在 Windows x64 使用 Python 3.12、uv 和系统 .NET Framework 4.x 编译器。以下 PowerShell 命令从干净的项目目录执行。构建器会校验嵌入式 Python 和 WebView2 SDK 的摘要。
+一次对话也许只持续一个下午，一篇论文却会在书架上陪我们很多年。
 
-```powershell
-uv venv --python 3.12
-uv pip install -e ".[test]"
-$cache = ".local\seventh"
-New-Item -ItemType Directory -Path $cache -Force
-.\.venv\Scripts\python.exe -m pytest -q --basetemp ".local\pytest-$([guid]::NewGuid())"
-Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip" -OutFile "$cache\python.zip"
-uv pip install --python .\.venv\Scripts\python.exe --no-deps --target "$cache\deps-pdfium" -r bench/windows-runtime.txt
-.\.venv\Scripts\python.exe -m bench.build_library
-.\.venv\Scripts\python.exe -m bench.xpi --runtime
-```
+**我们希望，读一篇论文花过的功夫，能留在这篇论文身边。** 今天和一位 Agent 设计实验，明天和另一位写论文，翻到同一篇文章时，都能从上次找到的证据读起。
 
-生成的插件在 `dist` 目录。公开测试使用虚构论文和模拟服务。
+一张**文献卡片**写给下一位读者，告诉他这篇论文问了什么、用了什么方法、有哪些局限。一张**短笺**回答今天的某个问题，附上能翻回去的出处。至于哪一点值得记进自己的研究笔记，留给白板前的人和 Agent 一起决定。
 
-## 许可
+## 给研究者
 
-原创代码、文档及图标采用 [PolyForm Noncommercial 1.0.0](LICENSE)。商业使用请另行获得许可。[第三方组件](THIRD_PARTY.md) 保留各自许可。
+### 纸鸦能做什么
 
-*Send the crows. Keep thinking.*
+- **找回一篇论文。** 只记得几个词、一个方法，或当时想解决的问题，也能在自己的 Zotero 库里找线索。
+- **翻到原处。** 在正文和补充材料里找一句话、一个数字，连同前后文一起读。要看图表，就把原图、图注或 PDF 原页摊开。
+- **发现联系。** 从一个问题出发，看看库里还有谁用过相似的方法，谁做过不同的对照。已有的文献卡片，换一位 Agent 也能接着用。
+- **让几只纸鸦分头读。** 选好文章，授权阅读模型围绕同一个问题逐篇读。每篇带回一张短笺，写明发现和没读到的部分。哪一条值得细看，就从那里翻回原文。
+- **把新论文带回来。** 你或 Agent 选定论文后，纸鸦可以按 DOI 查重，通过开放渠道或学校馆藏尝试获取全文。先暂存，等你说好收在哪里，再放进 Zotero。
+
+### 第一次接入
+
+**v0.6.0 · Windows 64 位组内试用**　[一页安装说明](START_HERE.md) · [条目侧栏实拍](assets/zotero-release.png)
+
+1. **装上纸鸦。** 在 Zotero 的插件管理器中从文件安装随包的 `.xpi`，选好解析和阅读方式，点「开始使用」。
+2. **选一篇熟悉的论文。** 在个人文库中选中论文，点右侧的纸鸦图标。点卡片页码回到原文，或展开「附件与操作」打开第一页。
+3. **接上 Agent。** 在「Zotero 设置 → PaperCrow → Agent 连接」选择客户端、填写项目、确认本地授权。未列出的本机客户端可选「其他 Agent」生成连接提示词。接入后问它一句。
+
+> 我在 Zotero 里选中了这篇文章。请用 PaperCrow 把第一页打开给我看看。
+
+初次使用无需安装 Python 或准备模型密钥。Zotero 开着时，纸鸦会整理选中和新增的个人 PDF。默认卡片只摘原文。在「Zotero 设置 → PaperCrow → 解析与阅读」分别配置 MinerU 和阅读模型，可选 DeepSeek Flash 或 OpenAI 兼容接口。手动上传 PDF 和手动建卡可以分别勾选「始终允许」。委托阅读按 Agent 连接单独授权。
+
+在「本地目录」按分类查看哪些论文已有解析和 AI 记录。展开一篇论文，可以查看正文和补充材料各自的处理情况、打开 PDF 或定位文件。详见[配置与授权](docs/options.md)。
+
+在 Zotero 中右键单篇论文或 PDF，可以直接「生成 AI 卡片」，或「把这篇文献叼给活跃的 Agent」。递送后即使选中了另一篇，仍可以对接收方说「看看纸鸦刚叼来的论文」。从旧版升级后请刷新一次客户端的 MCP 连接。
+
+## 给 Agent
+
+先记住我们刚才在想什么。去翻论文，带回最可能改变判断的那一条。其余留在书架上。
+
+[**Usage · 接口与调用方法**](USAGE.md) · [一页速查](docs/agent.md)
+
+从 `reader_status` 确认权限和可用能力。查事实就取原文，看图就打开原页，需要分头读时再委托。回来的时候，告诉我们证据在哪里，还有哪一处没看清。
+
+假如你在找答案的路上，瞥见一个我们俩都漏掉的对照，记得顺路捎回来。
+
+---
+
+**纸鸦回来时，我们能不能接着刚才的思路，往前多走一步？**
