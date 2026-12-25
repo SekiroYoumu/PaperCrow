@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96" role="img">
+<title>PaperCrow · 归鸦</title>
+<linearGradient id="dusk" x1="0.68" y1="0" x2=".38" y2="1">
+<stop offset="0" stop-color="#3E315D"/>
+<stop offset="0.47" stop-color="#73547D"/>
+<stop offset="1" stop-color="#DB8C78"/>
+</linearGradient>
+<rect width="96" height="96" rx="22" fill="url(#dusk)"/>
+<linearGradient id="sun" x1="0" y1="0" x2=".08" y2="1">
+<stop offset="0" stop-color="#FFE8B8"/>
+<stop offset="1" stop-color="#FFB783"/>
+</linearGradient>
+<circle cx="50.5" cy="47" r="34.5" fill="url(#sun)"/>
+<path fill="#483360" d="M40 39L49 19L61 41L54 49Z"/>
+<path fill="#211B33" d="M9 20L43 29L58 39C63 37.5 64.2 30.2 71.6 30.2Q78 30 80 35Q87 36.6 89.5 41.6Q83 39.6 78.8 40.3Q75.6 42 73 48Q69 57 58 59L41 62.5L18 77L11.4 68.2L32 53.5L20 40L27 42L14.8 30L24 33Z"/>
+<path fill="#604979" d="M9 20L51 50L32 53.5L20 40L27 42L14.8 30L24 33Z"/>
+<path fill="#36294F" d="M9 20L43 29L58 39L51 50Z"/>
+<path fill="#352848" d="M32 53.5L51 50L18 77L11.4 68.2Z"/>
+<circle cx="73" cy="35.8" r="1.8" fill="#FFCF99"/>
+</svg>

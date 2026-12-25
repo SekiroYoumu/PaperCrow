@@ -1,0 +1,290 @@
+#pc-settings {
+  max-width: 590px;
+}
+#pc-settings [hidden],
+#pc-tabs:empty,
+#pc-status:empty {
+  display: none !important;
+}
+#pc-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--pc-line);
+}
+#pc-badge {
+  width: 24px;
+  height: 24px;
+  margin-inline-end: 6px;
+}
+#pc-settings[data-state="first"] #pc-tabs {
+  border: none;
+  font-size: 1.16em;
+  margin: 0 0 10px;
+}
+#pc-settings[data-state="first"] #pc-badge {
+  width: 30px;
+  height: 30px;
+}
+#pc-settings #pc-tabs button {
+  margin: 0 !important;
+  padding: 6px 10px !important;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+}
+#pc-settings #pc-tabs button[aria-pressed="true"] {
+  font-weight: 600;
+  color: var(--pc-link);
+  border-bottom-color: var(--pc-link);
+}
+#pc-settings #pc-tabs button:hover:not(:disabled) {
+  background: var(--pc-tint);
+}
+#pc-settings summary {
+  font: inherit !important;
+  font-weight: 600 !important;
+}
+#pc-list > div {
+  border-top: 1px solid var(--pc-line);
+}
+#pc-list > div:first-child {
+  border: none;
+}
+#pc-settings span {
+  color: var(--pc-muted);
+}
+#pc-settings label:has(input:disabled) span {
+  color: var(--pc-disabled-text);
+}
+#pc-settings details {
+  border-color: var(--pc-line);
+}
+#pc-settings [role="group"] button[aria-pressed="true"] {
+  box-shadow: inset 0 0 0 1px var(--pc-link);
+}
+#pc-settings #pc-directory button:focus-visible {
+  outline-offset: -2px;
+}
+#pc-settings input[type="number"] {
+  max-width: 13em !important;
+}
+#pc-settings #pc-help,
+#pc-status {
+  background: var(--pc-tint);
+  padding: 8px 12px;
+  border-radius: 6px;
+  margin: 8px 0;
+  white-space: pre-wrap;
+}
+#pc-status {
+  color: var(--pc-ink);
+}
+#pc-settings #pc-mineru-link {
+  color: var(--pc-link);
+}
+#pc-provider-fields > div {
+  display: grid;
+  grid-template-columns: 6em minmax(0, 1fr);
+  align-items: center;
+}
+#pc-provider-fields label {
+  margin-bottom: 0 !important;
+}
+#pc-provider-fields input,
+#pc-provider-fields select {
+  min-width: 0 !important;
+}
+#pc-settings #pc-profiles {
+  padding-right: 28px !important;
+}
+#pc-test-model {
+  flex-shrink: 0;
+}
+#pc-page-directory {
+  font-size: 12px;
+}
+#pc-directory-summary,
+#pc-directory-controls,
+#pc-filters,
+#pc-pagination {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+#pc-directory-summary progress,
+#pc-directory-controls #pc-search {
+  flex: 1;
+  min-width: 0 !important;
+  accent-color: var(--pc-action);
+}
+#pc-directory-summary progress {
+  appearance: none;
+  border: none;
+  background: var(--pc-line);
+  border-radius: 4px;
+  overflow: hidden;
+  height: 8px;
+}
+#pc-directory-summary progress::-moz-progress-bar {
+  background: var(--pc-action);
+  border: none;
+}
+#pc-directory-summary button,
+#pc-directory-controls select {
+  margin-right: 0 !important;
+}
+#pc-filters {
+  flex-wrap: wrap;
+  gap: 3px;
+  margin: 6px 0;
+}
+#pc-directory,
+#pc-directory * {
+  box-sizing: border-box;
+  min-width: 0;
+}
+#pc-directory {
+  display: grid;
+  grid-template-columns: 28% minmax(0, 1fr);
+  border: 1px solid var(--pc-line);
+  border-radius: 6px;
+  overflow: hidden;
+  height: clamp(220px, 46vh, 490px);
+  margin: 8px 0;
+}
+#pc-tree,
+#pc-papers {
+  overflow: auto;
+  scrollbar-width: thin;
+}
+#pc-tree {
+  border-right: 1px solid var(--pc-line);
+  padding: 4px 0;
+  background: color-mix(in srgb, var(--pc-tint) 28%, transparent);
+}
+#pc-settings #pc-directory button,
+#pc-settings #pc-filters button {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  margin: 0 !important;
+  padding: 4px !important;
+  border: 0 !important;
+  border-radius: 3px !important;
+}
+#pc-settings #pc-filters button {
+  padding: 4px 6px !important;
+}
+#pc-settings :is(#pc-directory, #pc-filters) button:not(:hover):not([aria-pressed="true"]) {
+  background: transparent;
+  color: var(--pc-text);
+}
+#pc-settings #pc-directory .pc-children button:not(:hover) {
+  color: var(--pc-link);
+}
+#pc-settings #pc-filters button[aria-pressed="true"] {
+  box-shadow: inset 0 0 0 1px var(--pc-link);
+}
+#pc-filters b,
+#pc-papers b {
+  font-weight: normal;
+}
+#pc-directory .pc-paper > div,
+#pc-tree button > div,
+#pc-settings #pc-directory .pc-paper button:not(.pc-expand),
+#pc-settings #pc-directory .pc-children button {
+  display: block;
+  white-space: nowrap;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#pc-settings #pc-tree button {
+  justify-content: space-between;
+  width: 100%;
+  padding-right: 7px !important;
+  min-height: 29px;
+}
+#pc-tree button > span {
+  flex-shrink: 0;
+  font-size: 11px;
+}
+#pc-directory .pc-paper {
+  display: grid;
+  grid-template-columns: 53px minmax(0, 1fr) 17% 39px;
+  gap: 3px;
+  align-items: center;
+  min-height: 32px;
+  border-bottom: 1px solid color-mix(in srgb, var(--pc-line) 55%, transparent);
+}
+#pc-directory .pc-head {
+  position: sticky;
+  top: 0;
+  color: var(--pc-muted);
+  background: var(--pc-paper);
+  min-height: 27px;
+  z-index: 1;
+}
+#pc-directory .pc-head > div:first-child {
+  text-align: center;
+}
+#pc-directory .pc-head > div:nth-child(2) {
+  padding-left: 4px;
+}
+#pc-directory .pc-expand > div {
+  display: flex;
+  gap: 3px;
+  flex-wrap: wrap;
+}
+#pc-directory .pc-paper:hover:not(.pc-head),
+#pc-directory .pc-children {
+  background: color-mix(in srgb, var(--pc-tint) 58%, transparent);
+}
+#pc-settings #pc-directory .pc-expand[aria-expanded="true"] {
+  color: var(--pc-ink) !important;
+}
+#pc-directory .pc-children > div {
+  display: grid;
+  align-items: center;
+  gap: 5px;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  padding: 1px 6px 1px 14px;
+  font-size: 11px;
+}
+#pc-directory .pc-children > div > div {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+#pc-settings .pc-dot {
+  width: 8px;
+  height: 8px;
+  display: inline-block;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: #9aa4ac;
+}
+#pc-settings .pc-local {
+  background: #159577;
+}
+#pc-settings .pc-mineru {
+  background: #3785e2;
+}
+#pc-settings .pc-ai {
+  background: #9965da;
+}
+#pc-settings .pc-attention {
+  background: #e58820;
+}
+#pc-settings .pc-busy {
+  background: #00b6cb;
+}
+#pc-pagination {
+  justify-content: flex-end;
+}

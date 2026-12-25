@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="16" height="16" role="img">
+<title>PaperCrow · 纸翼 16</title>
+<linearGradient id="dusk" x1="0.68" y1="0" x2=".38" y2="1">
+<stop offset="0" stop-color="#302542"/>
+<stop offset="0.46" stop-color="#543E71"/>
+<stop offset="1" stop-color="#A66881"/>
+</linearGradient>
+<rect width="96" height="96" rx="22" fill="url(#dusk)"/>
+<path fill="#FFFAF1" d="M6 20L43 29L59 39C62 37 63 29 72 29Q79 29 81 35Q89 37 91 43L79 41.8C73 44 73 57 57 60L42 63L18 79L10 68L32 54Z"/>
+<path fill="#C1B1DF" d="M6 20L52 50L32 54Z"/>
+<path fill="#FFBA83" d="M32 54L52 50L18 79L10 68Z"/>
+</svg>

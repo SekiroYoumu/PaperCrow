@@ -1,0 +1,107 @@
+/* Dusk · one palette for the item pane and Zotero preferences. */
+:is(#pc-settings, [data-pc-card]) {
+  --pc-paper: light-dark(#fcfaf8, #24212c);
+  --pc-field: light-dark(#ffffff, #1d1a24);
+  --pc-text: light-dark(#2d2736, #f3eef7);
+  --pc-ink: light-dark(#44305f, #e3d6f7);
+  --pc-muted: light-dark(#6b6374, #c3bbce);
+  --pc-line: light-dark(#ded7e3, #494351);
+  --pc-control: light-dark(#908599, #888096);
+  --pc-tint: light-dark(#f1ebf8, #423353);
+  --pc-action: light-dark(#543e71, #d1b8f3);
+  --pc-on-action: light-dark(#ffffff, #2c1d3e);
+  --pc-action-hover: light-dark(#413056, #e0cdf9);
+  --pc-link: light-dark(#654387, #d8b9ff);
+  --pc-quote: light-dark(#b36b46, #ffba83);
+  --pc-focus: light-dark(#8152ad, #e6caff);
+  --pc-warning: light-dark(#944819, #ffc282);
+  --pc-danger: light-dark(#a1304e, #ff9aaf);
+  --pc-disabled: light-dark(#e9e6ec, #393541);
+  --pc-disabled-text: light-dark(#6c6575, #bbb3c6);
+  color: var(--pc-text);
+  line-height: 1.55;
+  text-align: start;
+  overflow-wrap: anywhere;
+  accent-color: var(--pc-action);
+}
+[data-pc-card] {
+  background: var(--pc-paper);
+  font: inherit;
+  line-height: 1.6;
+}
+:is(#pc-settings, [data-pc-card]) :is(strong, summary, label) {
+  color: var(--pc-ink);
+}
+:is(#pc-settings, [data-pc-card]) :where(button, select, input:not([type="checkbox"])) {
+  color: var(--pc-text);
+  background: var(--pc-field);
+  border: 1px solid var(--pc-control);
+  border-radius: 5px;
+  font: inherit;
+}
+:is(#pc-settings, [data-pc-card]) button {
+  color: var(--pc-ink);
+  cursor: pointer;
+}
+[data-pc-card] button {
+  font-size: 12px;
+}
+:is(#pc-settings, [data-pc-card]) :is(input, select):hover:not(:disabled) {
+  border-color: var(--pc-link);
+}
+:is(#pc-settings, [data-pc-card])
+  :where(button:hover:not(:disabled), button[aria-pressed="true"]):not(.pc-primary) {
+  color: var(--pc-ink);
+  border-color: var(--pc-link);
+  background: var(--pc-tint);
+}
+:is(#pc-settings, [data-pc-card]) button.pc-primary:not(:disabled) {
+  color: var(--pc-on-action);
+  background: var(--pc-action);
+  border-color: transparent;
+  padding: 5px 14px;
+}
+:is(#pc-settings, [data-pc-card]) button.pc-primary:hover:not(:disabled) {
+  color: var(--pc-on-action);
+  background: var(--pc-action-hover);
+}
+:is(#pc-settings, [data-pc-card]) :is(button, select, input):disabled {
+  opacity: 1;
+  cursor: default;
+  background: var(--pc-disabled);
+  color: var(--pc-disabled-text);
+}
+:is(#pc-settings, [data-pc-card]) :is(button, input, select, summary, a):focus-visible {
+  outline: 2px solid var(--pc-focus);
+  outline-offset: 1px;
+}
+:is(#pc-settings, [data-pc-card]) .pc-hint {
+  color: var(--pc-muted);
+}
+:is(#pc-settings, [data-pc-card]) [data-tone="warning"] {
+  color: var(--pc-warning);
+}
+:is(#pc-settings, [data-pc-card]) [data-tone="danger"] {
+  color: var(--pc-danger);
+}
+:is(#pc-settings, [data-pc-card]) [data-tone="progress"] {
+  color: var(--pc-link);
+}
+:is(#pc-settings, [data-pc-card]) a {
+  color: var(--pc-link);
+}
+:is(#pc-settings, [data-pc-card]) button.pc-link:not(:disabled) {
+  border: 0;
+  background: transparent;
+  color: var(--pc-link);
+  margin: 0;
+  padding: 2px 0;
+}
+:is(#pc-settings, [data-pc-card]) button.pc-link:hover:not(:disabled) {
+  text-decoration: underline;
+}
+[data-pc-card] .pc-quote {
+  margin: 8px 0 4px;
+  border-inline-start: 2px solid var(--pc-quote);
+  padding-inline: 10px 4px;
+}
