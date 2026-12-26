@@ -9,12 +9,9 @@ import re
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
+from .captions import IMAGE, LABEL, caption, label
 from .source import Attachment, Problem
 
-LABEL = re.compile(
-    r"^(?P<extra>supplementary\s+|supplemental\s+|suppl\.?\s+|补充|附)?"
-    r"(?P<kind>fig(?:ure)?\.?|table|图|表)\s*(?P<number>(?:S\s*)?\d+[a-z]?)(?!\w)", re.I
-)
 HEAD = re.compile(r"(?m)^[ \t]*#{1,6}[ \t]+([^\r\n]+)")
 # Local parsers may embed megabytes of image bytes. Skip the link as a span
 # boundary so prose keeps its original offsets and no image data enters a prompt.
@@ -22,22 +19,10 @@ BOUNDARY = re.compile(
     r"(?m)\r?\n[ \t]*\r?\n|(?=^#{1,6}[ \t])"
     r"|!\[[^\]\n]*\]\((?i:data:image/[^;)\s]+;base64,)[^)]*\)"
 )
-IMAGE = re.compile(r"!\[[^\]\n]*\]\((images/[^()\n]+)\)")
 MAX_BLOCK = 1800
 EVIDENCE = re.compile(
     r"([ugl])(\d{1,15})\.([A-Z0-9]{8})\.([A-Z0-9]{8})\.([A-Za-z0-9_-]{16})\.(\d{1,9})-(\d{1,9})"
 )
-
-
-def label(value: str) -> str:
-    m = LABEL.match(value.strip(" #*\t"))
-    if not m:
-        return ""
-    kind = "Fig" if m["kind"].lower().startswith(("f", "图")) else "Table"
-    number = "".join(m["number"].lower().split())
-    if m["extra"] and not number.startswith("s"):
-        number="s"+number
-    return kind + " " + ("S" + number[1:] if number.startswith("s") else number)
 
 
 def unpack(eid: str):
@@ -168,14 +153,15 @@ class Document:
                 if a == b:
                     continue
                 raw = item.text[a:b]
-            name = label(IMAGE.sub("", raw).lstrip())
+            previous = item.text[max(0, a - 90) : a]
+            name = caption(raw, previous)
             paths = IMAGE.findall(raw)
             for pos, entries in mapping.items():
                 if not a <= pos < b:
                     continue
                 for entry in entries:
                     tag = label(str(entry.get("label", "")))
-                    if tag and (not name or name == tag):
+                    if tag and (name == tag or (not name and caption(entry["caption"]) == tag)):
                         name = tag
                         paths.append(entry.get("path"))
             images = sorted({p for p in paths if valid_image(item, p)})

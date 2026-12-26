@@ -1,8 +1,10 @@
 """Force worker/catalog interleavings without timers, credentials or a live model."""
 
 import asyncio
+import json
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -10,6 +12,7 @@ from reportlab.pdfgen.canvas import Canvas
 
 from papercrow import attachment_roles, parsers
 from papercrow.home import Home
+from papercrow.inventory import inventory
 from papercrow.pairing import save_json
 from papercrow.reader import MockReader, compact
 from papercrow.recall import recall
@@ -238,3 +241,147 @@ def test_cancelled_automatic_policy_cannot_start_next_queued_pdf(home, calls, mo
     home.sync_catalog()
     tick(home)
     assert not calls and home.shelf.next("") is None
+
+
+def bulk(files, **options):
+    return (
+        dict(
+            action="settings",
+            options=dict(OPTIONS, existing="cards"),
+            confirm_existing=True,
+            confirm_inferred=True,
+            files={PARENT: {f["key"]: f["stamp"] for f in files}},
+        )
+        | options
+    )
+
+
+def test_upgrade_refill_requires_consent_and_keeps_future_scope_separate(home, calls):
+    pdf = dict(article(home.root), title="PDF")
+    publish(home.root, pdf, "existing")
+    home.command(bulk([pdf], confirm_inferred=False))
+    home.sync_catalog()
+    tick(home)
+    assert not calls
+    # 0.7.0 recorded neither a skip reason nor a grant for inferred roles.
+    with closing(home.nest.connect()) as db, db:
+        db.execute("UPDATE jobs SET details=json_remove(details,'$.skipped')")
+    save_json(
+        home.root / "settings.json",
+        {k: v for k, v in home.settings.items() if not k.startswith("inferred_")},
+    )
+    h = Home(home.root)
+    h.command(dict(action="settings", options=dict(OPTIONS, existing="cards")))
+    h.sync_catalog()
+    tick(h)
+    assert not calls
+    assert inventory(h.nest, [])["papers"][PARENT]["issue"] == "candidate"
+    q = h.queue_status()
+    assert (q["fulltext"], q["ai"], q["excerpt"], q["failed"], q["review"]) == (1, 0, 1, 0, 1)
+    h.command(bulk([pdf]))
+    assert h.settings["inferred_existing"] and not h.settings["inferred_incoming"]
+    h = Home(home.root)  # Restart between approval and the first sync.
+    h.sync_catalog()
+    with patch.object(parsers, "parse", side_effect=AssertionError("already indexed")):
+        tick(h)
+    assert len(calls) == 1
+    q = h.queue_status()
+    assert (q["ai"], q["excerpt"], q["failed"], q["review"]) == (1, 0, 0, 0)
+    h.command(bulk([pdf]))
+    h.sync_catalog()
+    assert h.shelf.next("") is None
+    assert len(calls) == 1
+
+
+def test_failed_response_requires_explicit_retry_even_with_the_same_scope(home, calls):
+    pdf = article(home.root)
+    publish(home.root, pdf, "existing")
+    home.command(bulk([pdf]))
+    home.sync_catalog()
+    with patch("papercrow.home.ChatReader.complete", return_value=("{}", {})) as invalid:
+        tick(home)
+        invalid.assert_awaited_once()
+    assert home.queue_status()["failed"] == 1
+    assert inventory(home.nest, [])["papers"][PARENT]["issue"] == "invalid_card"
+    home.command(dict(action="settings", options=dict(OPTIONS, existing="cards")))
+    home.sync_catalog()
+    tick(home)
+    assert not calls
+    home.command(bulk([pdf]))
+    home.sync_catalog()
+    tick(home)
+    assert len(calls) == 1 and home.queue_status()["ai"] == 1
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+def test_incoming_only_allows_unmarked_files_after_its_own_confirmation(tmp_path, calls, fresh):
+    h = Home(tmp_path)
+    h.command(dict(action="settings", options=OPTIONS, confirm_auto=True, confirm_inferred=fresh))
+    h = Home(tmp_path)
+    publish(tmp_path, dict(article(tmp_path), title="PDF"), "incoming")
+    h.sync_catalog()
+    tick(h)
+    assert len(calls) == int(fresh)
+    assert h.queue_status()["review"] == int(not fresh)
+
+
+def test_refill_unlabelled_si_only_and_skip_changed_bytes(home, calls):
+    pdf = article(home.root)
+    publish(home.root, pdf, "existing")
+    home.command(bulk([pdf]))
+    home.sync_catalog()
+    tick(home)
+    assert len(calls) == 1
+    source = home.root / "second.pdf"
+    c = Canvas(str(source))
+    c.drawString(40, 680, "Supporting Information")
+    c.drawString(40, 620, "An additional control at a fixed speed of 170 rpm.")
+    c.save()
+    other = dict(
+        key="OTHER001",
+        filename="second.pdf",
+        title="PDF",
+        path=str(source),
+        stamp=[source.stat().st_size, source.stat().st_mtime_ns // 1_000_000],
+    )
+    record = home.catalog.record(PARENT)
+    record["files"].append(other)
+    save_json(home.catalog.folder / (PARENT + ".json"), record)
+    home.sync_catalog()
+    tick(home)
+    assert len(calls) == 1 and home.queue_status()["review"] == 1
+    assert inventory(home.nest, [])["papers"][PARENT]["issue"] == "changed"
+    confirm = bulk([pdf, other])
+    assert home.card_estimate(confirm["files"]) == dict(skip=0, calls=1)
+    home.command(confirm)
+    home.sync_catalog()
+    tick(home)
+    assert [json.loads(body)[0]["role"] for body in calls] == ["main", "supplement"]
+    assert home.card_estimate(confirm["files"]) == dict(skip=1, calls=0)
+    assert home.queue_status()["review"] == 0
+
+
+@pytest.mark.parametrize("case", ["unmarked", "ambiguous", "changed", "conflict", "translation"])
+def test_new_card_scope_remains_bounded(case, home, calls):
+    pdf = dict(article(home.root), title="PDF")
+    files = [pdf]
+    if case == "changed":
+        pdf["stamp"][1] -= 1
+    if case == "translation":
+        pdf["title"] = "Translation"
+    if case == "ambiguous":
+        files.append(dict(pdf, key="OTHER002"))
+    if case == "conflict":
+        source = Path(pdf["path"])
+        c = Canvas(str(source))
+        c.drawString(40, 680, "DOI: 10.9999/not-this-article")
+        c.drawString(40, 620, "A misplaced full text about winter birds.")
+        c.save()
+        pdf["stamp"] = [source.stat().st_size, source.stat().st_mtime_ns // 1_000_000]
+    publish(home.root, pdf, "existing")
+    record = home.catalog.record(PARENT)
+    save_json(home.catalog.folder / (PARENT + ".json"), dict(record, files=files, doi="10.9999/other"))
+    home.command(bulk(files))
+    home.sync_catalog()
+    tick(home)
+    assert len(calls) == (1 if case == "unmarked" else 0)

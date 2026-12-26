@@ -226,6 +226,7 @@ class Zotero:
                     collections=d.get("collections", []),
                     date=d.get("date", ""),
                     doi=d.get("DOI", ""),
+                    journal=d.get("publicationTitle", ""),
                     authors=[
                         c.get("lastName", c.get("name", ""))
                         for c in d.get("creators", [])

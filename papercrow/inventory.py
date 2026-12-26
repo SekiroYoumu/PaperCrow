@@ -4,20 +4,64 @@ import json
 import sqlite3
 from contextlib import closing
 
+from .index import path_for
 from .shelf import LIB
 
 
 def issue(details):
     codes = set(details.get("errors", {}).values()) | {details.get("error")}
+    if "reader_failed" in codes:
+        if "card_unconfirmed" in details.get("failures", {}).values():
+            return "unconfirmed"
+        if "invalid_card" in details.get("failures", {}).values():
+            return "invalid_card"
+        return "reader"
     if "pdf_unavailable" in codes:
         return "missing"
     if "mineru_failed" in codes:
         return "parser"
-    if "reader_failed" in codes:
-        return "reader"
     if codes & {"choose_attachments", "role_unknown"}:
         return "roles"
     return "other"
+
+
+def card_progress(nest):
+    """Read the same lightweight snapshot as recall. Never inspect PDF bytes or note text."""
+    path = path_for(nest, LIB)
+    stats = dict(fulltext=0, ai=0, excerpt=0, failed=0, review=0)
+    excerpts = set()
+    if path.is_file():
+        try:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+                for key, readable, kind in db.execute("""
+                    SELECT parent, EXISTS(SELECT 1 FROM json_each(files) WHERE value='ready'), kind
+                    FROM papers LEFT JOIN shelf_info USING(parent)"""):
+                    stats["fulltext"] += readable
+                    stats["ai"] += kind == "ai"
+                    if kind == "excerpt":
+                        excerpts.add(key)
+        except sqlite3.OperationalError:
+            # A pre-upgrade snapshot may still be awaiting its first publication.
+            return {}, {}
+    stats["excerpt"] = len(excerpts)
+    gaps = {}
+    with closing(nest.connect()) as db:
+        for key, state, raw in db.execute("""
+                SELECT parent, state, details FROM jobs JOIN catalog_state USING(parent)
+                WHERE policy='cards' AND state IN ('ready','retry')"""):
+            result = json.loads(raw)
+            if state == "retry":
+                reason = issue(result)
+            elif result.get("skipped"):
+                reason = next(iter(result["skipped"].values()))
+            elif key in excerpts:
+                # In 0.7.0, a skipped unlabelled PDF was stored as a ready excerpt.
+                reason = "candidate"
+            else:
+                continue
+            gaps[key] = reason
+            stats["failed" if reason in ("reader", "invalid_card", "unconfirmed") else "review"] += 1
+    return stats, gaps
 
 
 def inventory(nest, note_paths):
@@ -64,6 +108,13 @@ def inventory(nest, note_paths):
                 for key in info.get("errors", {}):
                     if len(key) == 8:
                         mark(parent, key, "attention")
+
+    _, gaps = card_progress(nest)
+    for key, reason in gaps.items():
+        row = paper(key)
+        row["issue"] = reason
+        if "attention" not in row["flags"]:
+            row["flags"].append("attention")
 
     incomplete = False
     for path in note_paths:

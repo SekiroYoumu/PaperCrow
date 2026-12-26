@@ -5,12 +5,14 @@ import json
 import os
 import shutil
 import sqlite3
+import threading
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import cards, parsers
+from .desk import range_error
 from .reader import compact, prepare
 from .source import KEY, Problem, check_item, classify
 
@@ -70,7 +72,10 @@ class Nest:
         self.objects = self.root / "objects"
         self.objects.mkdir(parents=True, exist_ok=True)
         self.db = self.root / "nest.sqlite"
-        with closing(self.connect()) as db, db:
+        # Shared by this profile's workers. Parsing, hashing and network calls
+        # happen outside the lock. Each thread still owns its SQLite connections.
+        self.write_lock = threading.RLock()
+        with self.write_lock, closing(self.connect()) as db, db:
             db.executescript("""
             CREATE TABLE IF NOT EXISTS files(
                library TEXT, parent TEXT, key TEXT, sha TEXT, object TEXT, backend TEXT,
@@ -277,12 +282,20 @@ class Nest:
                     if path.is_file() and path.resolve().is_relative_to(imported.folder.resolve()):
                         (work / "images").mkdir(exist_ok=True)
                         shutil.copyfile(path, work / "images" / path.name)
-            if not dest.exists():
-                os.replace(work, dest)
-            else:
-                for name in ("full.md", "manifest.json"):
-                    os.replace(work / name, dest / name)
-            with closing(self.connect()) as db, db:
+            # Identical PDFs in different papers can finish together. A valid
+            # object is immutable and may already be open in another reader.
+            repair = []
+            if dest.exists():
+                for name, expected in (("full.md", raw), ("manifest.json", manifest)):
+                    path = dest / name
+                    if not path.is_file() or path.read_bytes() != expected:
+                        repair.append(name)
+            with self.write_lock, closing(self.connect()) as db, db:
+                if not dest.exists():
+                    os.replace(work, dest)
+                else:
+                    for name in repair:
+                        os.replace(work / name, dest / name)
                 db.execute(
                     "INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?)",
                     (lib, parent, item.key, sha, obj, backend),
@@ -323,6 +336,25 @@ class Nest:
             raise Problem("card_stale")
         return card
 
+    def card_fallback(self, library, parent, snapshot):
+        # Never turn a missing card into an implicit PDF read. Catalog.fetch can
+        # open several PDFs just to resolve roles, so consult metadata only.
+        hint = dict(next_step="inspect 核对附件，locate 查原文，gallery 看图。")
+        if snapshot or library != "users/0" or not hasattr(self.source, "record"):
+            return hint
+        try:
+            record = self.source.record(parent)
+        except Problem:
+            return hint
+        if record.get("deleted"):
+            return dict(next_step="请核对 Zotero 中的条目是否已移除。")
+        files = record.get("files", [])
+        local = [f["key"] for f in files if f.get("path")]
+        if not local:
+            return dict(next_step="请先同步 PDF 到本机。" if files else "条目未附 PDF。")
+        hint["attachments"] = local[:12]
+        return hint
+
     def browse(
         self,
         library,
@@ -334,8 +366,19 @@ class Nest:
         snapshot=False,
         saved=False,
     ):
-        if sum(map(bool, (parents, collection, saved))) != 1 or offset < 0 or not 1 <= limit <= 50:
-            raise Problem("invalid_page")
+        if sum(map(bool, (parents, collection, saved))) != 1:
+            retry = dict(saved=True)
+            if parents or collection:
+                retry = dict(saved=False, collection=None) if parents else dict(saved=False)
+            return dict(
+                status="error",
+                error="invalid_scope",
+                parameter="scope",
+                next_step="请只选一种范围。parents 传条目编号列表，collection 传分类编号，saved=true 浏览全部已有卡片。",
+                retry_with=retry,
+            )
+        if error := range_error("offset", offset, 0) or range_error("limit", limit, 1, 50):
+            return error
         if saved:
             with closing(self.connect()) as db:
                 parents = [
@@ -349,14 +392,23 @@ class Nest:
                 raise Problem("collection_unavailable")
             parents = self.source.parents(library, collection)
         if full and len(parents) > 1:
-            raise Problem("one_card_only")
+            return dict(
+                status="error",
+                error="one_card_only",
+                parameter="full",
+                next_step="一次只能展开一张完整卡片。可先浏览摘要，再用 parents 指定一篇。",
+                retry_with=dict(full=False),
+            )
         result = []
         for p in parents[offset : offset + limit]:
             try:
                 card = self.card(library, p, snapshot)
                 result.append(dict(parent=p, **(card if full else cards.brief(card))))
             except Problem as e:
-                result.append(dict(parent=p, error=str(e)))
+                entry = dict(parent=p, error=str(e))
+                if str(e) == "card_missing":
+                    entry.update(self.card_fallback(library, p, snapshot))
+                result.append(entry)
         out = dict(items=result, next=offset + limit if offset + limit < len(parents) else None)
         if snapshot:
             out["freshness"] = "last_sync_unchecked"
@@ -399,7 +451,7 @@ class Nest:
                 card = await cards.build(docs, gaps, reader)
                 if sig != self.signature(lib, parent, keys):
                     raise Problem("source_changed_during_sync")
-                with closing(self.connect()) as db, db:
+                with self.write_lock, closing(self.connect()) as db, db:
                     db.execute(
                         "INSERT OR REPLACE INTO cards VALUES(?,?,?,?)", (lib, parent, sig, compact(card))
                     )
@@ -410,7 +462,7 @@ class Nest:
             stats.update(state="failed", error="timeout")
         except (OSError, ValueError, sqlite3.Error):
             stats.update(state="failed", error="storage_failure")
-        with closing(self.connect()) as db, db:
+        with self.write_lock, closing(self.connect()) as db, db:
             db.execute(
                 "INSERT OR REPLACE INTO attempts VALUES(?,?,?,?)",
                 (lib, parent, stats["state"], compact(stats)),

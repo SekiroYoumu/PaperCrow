@@ -2,8 +2,9 @@
 
 import base64
 import re
-from collections import OrderedDict
+from collections import Counter, OrderedDict, defaultdict
 from contextlib import ExitStack, closing
+from dataclasses import dataclass
 from io import BytesIO
 from zipfile import ZipFile
 
@@ -14,64 +15,115 @@ from pypdfium2 import PdfiumError
 
 from . import display, pdf, wiley
 from .attachment_roles import CONFLICT
+from .captions import caption, entries, mentions
 from .desk import choose
-from .evidence import IMAGE, LABEL, Document, label
+from .evidence import Block, Document, label
 from .intent import norm
 from .locate import fragments
 from .nest import fingerprint
 from .reader import compact
 from .source import Problem
 
-BODY = re.compile(
-    r"^(?:shows?|illustrates?|presents?|demonstrates?|depicts?|summarizes?|and|is|are|was|were|in|for|provides?|displays?|compares?|indicates?|reveals?|describes?|gives?|reports?)\b|^(?:所示|显示|中|给出)",
-    re.I,
-)
+
+@dataclass
+class Plate:
+    page: int | None
+    tag: str
+    text: str
+    rect: tuple | None = None
+    block: Block | None = None
+    source: str = "pdf_text_block"
 
 
-def caption(text):
-    text = IMAGE.sub("", text).strip(" #*\n\t\r")
-    m = LABEL.match(text)
-    if not m:
-        return ""
-    tail = text[m.end() :].lstrip()
-    if m["number"][-1].isalpha() and not tail.startswith((".", ":", "|", "：")):
-        return ""
-    if not tail or tail.startswith(("(", ")", ",", "，", ";", "–", "-")) or BODY.match(tail):
-        return ""
-    if re.search(r"\.{4,}\s*\d+$", tail):
-        return ""
-    if tail.startswith(".") and (not tail[1:].strip() or BODY.match(tail[1:].strip())):
-        return ""
-    return label(text)
+class InvalidPage(Problem):
+    def __init__(self, pages=None):
+        super().__init__("invalid_page")
+        self.pages = pages
 
 
-def pages(book):
-    for i, page in enumerate(book):
-        # PDF text runs may split the prefix and the number across lines.
-        # Search caption starts within this PDF only, never inline citations.
-        with closing(page.get_textpage()) as source:
-            text = source.get_text_range()
-            captured = set()
-            for match in re.finditer(r"(?m)^[ \t]*(?=(?:supp|fig|table|图|表|附|补))", text, re.I):
-                snippet = text[match.end() : match.end() + 1200].replace("\r\n", "\n")
-                # Reject wrapped prose such as "as shown in\\nSupplementary Fig. 2."
-                before = text[max(0, match.start() - 90) : match.start()].rstrip()
-                if re.search(r"(?i)\b(?:see|in|to|as|and|from|of|compare|cf\.)$|[(,]$", before):
+def _units(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _box(source, pos, *, loose=False):
+    # PDFium text offsets count UTF-16 units and can differ from character
+    # indices, notably on pages with mathematical symbols or hidden glyphs.
+    try:
+        index = raw_pdf.FPDFText_GetCharIndexFromTextIndex(source, pos)
+        return None if index < 0 else source.get_charbox(index, loose=loose)
+    except (IndexError, RuntimeError, PdfiumError):
+        return None
+
+
+def _pdf_caption(source, raw, start, rect):
+    """Stop at a new column or paragraph, keeping wrapped lines of the caption."""
+    previous = _box(source, start, loose=True) or rect
+    for line in re.finditer(r"\r?\n[ \t]*(?=\S)", raw):
+        box = _box(source, start + _units(raw[: line.end()]), loose=True)
+        if not previous or not box:
+            break
+        height = max(previous[3] - previous[1], box[3] - box[1], 5)
+        gap = previous[3] - box[3]
+        if gap > height * 2 or gap < -height or abs(previous[0] - box[0]) > 80:
+            raw = raw[: line.start()]
+            break
+        previous = box
+    return raw.strip().replace("\r\n", "\n")
+
+
+def catalog(book, doc):
+    """One attachment only. Merge physical captions with explicit parser page anchors."""
+    found = []
+    refs = defaultdict(set)
+    by_tag = defaultdict(list)
+    for n, page in enumerate(book, 1):
+        with closing(page), closing(page.get_textpage()) as source:
+            raw = source.get_text_range(errors="replace")
+            for tag in mentions(raw):
+                refs[tag].add(n)
+            for tag, text, pos in entries(raw):
+                pos = _units(raw[:pos])
+                rect = _box(source, pos)
+                text = _pdf_caption(source, text, pos, rect)
+                if caption(text) != tag or any(p.page == n and p.text == text for p in by_tag[tag]):
                     continue
-                tag = caption(snippet)
-                if not tag or tag in captured:
-                    continue
-                captured.add(tag)
-                raw = re.split(
-                    r"\n\s*\n|\n(?=(?i:(?:supplement\w+\s+)?(?:fig(?:ure)?\.?|table)\s*S?\d))",
-                    snippet,
-                    1,
-                )[0].strip()
-                try:
-                    rect = source.get_charbox(match.end())
-                except (IndexError, RuntimeError):
-                    rect = None
-                yield i, tag, raw, rect
+                plate = Plate(n, tag, text, rect)
+                found.append(plate)
+                by_tag[tag].append(plate)
+    if not doc:
+        return found, refs
+
+    # An unpaged cache block may corroborate a unique PDF caption, never choose
+    # between duplicates or move a figure onto a page that merely mentions it.
+    cached = defaultdict(list)
+    for block in doc.blocks:
+        heading = re.fullmatch(r"PDF (\d{1,7})", block.heading)
+        n = int(heading[1]) if heading else None
+        if book and n is not None and not 1 <= n <= len(book):
+            continue
+        previous = doc.item.text[max(0, block.start - 90) : block.start]
+        for tag, text, _ in entries(block.text, previous):
+            cached[tag].append(Plate(n, tag, text, block=block, source="page_caption"))
+    for tag, candidates in cached.items():
+        physical = by_tag[tag]
+        for plate in physical:
+            possible = [
+                c
+                for c in candidates
+                if (c.page == plate.page or (not c.page and len(physical) == 1))
+                and _matches(plate.text, c.text)
+            ]
+            if len(possible) == 1:
+                match = possible[0]
+                plate.block = match.block
+                if tag.startswith("Fig") and len(match.text) > len(plate.text):
+                    plate.text = match.text
+                    plate.source = "matched_cache"
+        for c in candidates:
+            if not physical or (c.page and not any(p.page == c.page for p in physical)):
+                found.append(c)
+    found.sort(key=lambda p: p.page or len(book) + 1)
+    return found, refs
 
 
 def raster(page, box, edge):
@@ -135,20 +187,50 @@ def source_doc(library, parent, item):
         return None
 
 
-def linked(doc, tag, text):
-    if not doc:
-        return None
-    # Reject mismatched captions, including identical figure numbers on other pages.
-    words = norm(text).split()
-    matched = [
-        b
-        for b in doc.blocks
-        if b.name == tag
-        and caption(b.text) == tag
-        and len(words) >= 4
-        and norm(IMAGE.sub("", b.text)).startswith(" ".join(words[: min(6, len(words))]))
-    ]
-    return matched[0] if len(matched) == 1 else None
+def _matches(text, cached):
+    a, b = norm(text).split(), norm(cached).split()
+    n = min(len(a), len(b))
+    return a == b or (n >= 4 and a[:n] == b[:n])
+
+
+def label_gaps(found, refs):
+    """Report suspicious internal jumps. Keep main, SI, panels and tables separate."""
+    groups = defaultdict(lambda: defaultdict(set))
+    counts = Counter()
+    result = []
+    for plate in found:
+        match = re.fullmatch(r"(Fig S?|Table S?)(\d{1,4})", plate.tag)
+        if plate.page and match:
+            groups[match[1]][int(match[2])].add(plate.page)
+            counts[plate.tag] += 1
+    for prefix, pages in groups.items():
+        last = None
+        for number in sorted(pages):
+            if last is not None and number > last + 1:
+                # Never expand a malformed label into thousands of missing rows.
+                tag = prefix + str(last + 1)
+                left, right = max(pages[last]), min(pages[number])
+                candidates = list(range(left, right + 1)) if 0 <= right - left < 8 else [left, right]
+                gap = dict(
+                    reason="missing_label",
+                    at=tag,
+                    candidate_pages=candidates,
+                )
+                if number > last + 2:
+                    gap["through"] = prefix + str(number - 1)
+                if refs.get(tag):
+                    gap["mentioned_on"] = sorted(refs[tag])[:8]
+                result.append(gap)
+            if counts[prefix + str(number)] > 1:
+                result.append(
+                    dict(
+                        reason="duplicate_label",
+                        at=prefix + str(number),
+                        choose_pages=sorted(pages[number])[:16],
+                    )
+                )
+            last = number
+    return result[:16]
 
 
 def table_row(doc, block, row):
@@ -226,7 +308,7 @@ def page_view(parent, item, page, edge, version=None):
         if key not in _pages:
             with pdf_open(item) as book:
                 if page > len(book):
-                    raise Problem("invalid_page")
+                    raise InvalidPage(len(book))
                 meta, image = raster(book[page - 1], None, edge)
                 if fingerprint(item) != stamp:
                     raise Problem("evidence_changed")
@@ -251,9 +333,21 @@ def first_page(desk, parent, item):
     return page_view(parent, item, 1, 1600)
 
 
-def gallery(desk, library, parent, attachment=None, offset=0, limit=4):
-    if not 1 <= limit <= 8 or offset < 0:
-        raise Problem("invalid_page")
+def gallery(
+    desk, library, parent, attachment=None, offset=0, limit=4, thumbnails=True, full_caption=False
+):
+    maximum = 8 if thumbnails else 32
+    if not 1 <= limit <= maximum:
+        raise Problem("invalid_limit")
+    if offset < 0:
+        raise Problem("invalid_offset")
+
+    def describe(text):
+        preview = " ".join(text.split())
+        if full_caption:
+            return dict(caption=text)
+        return dict(preview=preview[:110].rstrip() + ("…" if len(preview) > 110 else ""))
+
     items = desk.originals(library, parent, [attachment] if attachment else None)
     if attachment:
         items = [choose(items, attachment)]
@@ -267,53 +361,73 @@ def gallery(desk, library, parent, attachment=None, offset=0, limit=4):
                 for tag, entry in item.manifest["figures"].items():
                     count += 1
                     if offset < count <= offset + limit:
-                        meta, image = drawing(item, entry, 300)
-                        rows.append(
-                            dict(
-                                attachment=item.key,
-                                role=item.role,
-                                at=tag,
-                                version=item.stamp,
-                                preview=entry["caption"][:74],
-                                view="graphic",
-                                **meta,
-                            )
+                        row = dict(
+                            attachment=item.key,
+                            role=item.role,
+                            at=tag,
+                            version=item.stamp,
+                            view="directory",
+                            **describe(entry["caption"]),
                         )
-                        images.append(image)
+                        if thumbnails:
+                            meta, image = drawing(item, entry, 300)
+                            row.update(view="graphic", image_index=len(images), **meta)
+                            images.append(image)
+                        rows.append(row)
                 if fingerprint(item) != item.stamp:
                     raise Problem("evidence_changed")
                 continue
+            version = fingerprint(item)
             with pdf_open(item) as book:
-                version = fingerprint(item)
-                found = list(pages(book))
+                found, refs = catalog(book, source_doc(library, parent, item))
                 if not found:
                     gaps.append(dict(attachment=item.key, reason="no_labels", pages=len(book)))
-                for n, tag, text, rect in found:
+                for gap in label_gaps(found, refs):
+                    gaps.append(dict(attachment=item.key, version=version, **gap))
+                kind = role(item, [p.tag for p in found])
+                # Ownership is determined from the whole directory, not session
+                # history. A later slice can point back to an earlier thumbnail.
+                owners = {}
+                selected = {p.page for i, p in enumerate(found, count) if offset <= i < offset + limit}
+                for plate in found:
                     count += 1
-                    if not offset < count <= offset + limit:
+                    if count > offset + limit or plate.page not in selected:
                         continue
-                    page = book[n]
-                    crop = graphic(page, rect) if tag.startswith("Fig") else None
-                    meta, image = raster(page, crop, 300)
-                    rows.append(
-                        dict(
-                            attachment=item.key,
-                            role=role(item, [x[1] for x in found]),
-                            at=tag,
-                            page=n + 1,
-                            version=version,
-                            preview=text[:74],
-                            view="graphic" if crop else "page",
-                            **meta,
-                        )
+                    row = dict(
+                        attachment=item.key,
+                        role=kind,
+                        at=plate.tag,
+                        version=version,
+                        page=plate.page,
+                        view="directory",
+                        **describe(plate.text),
                     )
-                    images.append(image)
+                    if not plate.page:
+                        row.update(view="caption_only", id=plate.block.eid)
+                    elif thumbnails:
+                        with closing(book[plate.page - 1]) as page:
+                            crop = graphic(page, plate.rect) if plate.tag.startswith("Fig") else None
+                            row["view"] = "graphic" if crop else "page"
+                            owner, index = owners.setdefault(
+                                (plate.page, crop), (count - 1, len(images))
+                            )
+                            if owner < offset:
+                                row["thumbnail_offset"] = owner
+                            elif owner == count - 1:
+                                meta, image = raster(page, crop, 300)
+                                row.update(image_index=len(images), **meta)
+                                images.append(image)
+                            else:
+                                row["image_index"] = index
+                    if count > offset:
+                        rows.append(row)
                 if fingerprint(item) != version:
                     raise Problem("evidence_changed")
-        except Problem as e:
+        except (Problem, OSError, PdfiumError) as e:
             if str(e) == "evidence_changed":
                 raise
-            gaps.append(dict(attachment=item.key, reason=str(e)))
+            reason = str(e) if isinstance(e, Problem) else "render_unavailable"
+            gaps.append(dict(attachment=item.key, reason=reason))
     result = dict(items=rows, gaps=gaps, next=offset + limit if offset + limit < count else None)
     staged = wiley.related(desk.source, library, parent)
     if staged:
@@ -334,7 +448,11 @@ def figure(
     row=None,
     following=False,
 ):
-    if not (at or page) or not 400 <= edge <= 2500 or (page is not None and page < 1):
+    if page is not None and page < 1:
+        raise InvalidPage()
+    if not 400 <= edge <= 2500:
+        raise Problem("invalid_edge")
+    if not (at or page):
         raise Problem("invalid_request")
     tag = label(at or "")
     if at and not tag:
@@ -349,14 +467,25 @@ def figure(
         items = [i for i in get(library, parent, None) if i.role in roles and i.why != CONFLICT]
         items.sort(key=lambda i: roles.index(i.role))
 
-    gaps = []
+    gaps, results = [], []
+    choose_si = len(items) > 1 and " S" in tag
     for item in items:
         try:
             if not tag and not region and not following and not item.docx:
                 meta, images = page_view(parent, item, page, edge, version)
             else:
                 meta, images = _figure(
-                    library, parent, item, tag, page, version, region, edge, row, following
+                    library,
+                    parent,
+                    item,
+                    tag,
+                    page,
+                    version,
+                    region,
+                    edge,
+                    row,
+                    following,
+                    probe=choose_si,
                 )
         except (Problem, OSError, PdfiumError) as exc:
             if isinstance(exc, Problem):
@@ -369,13 +498,57 @@ def figure(
                 code in ("pdf_unavailable", "invalid_pdf", "locked_or_empty")
                 or (version is not None and code == "evidence_changed")
             ):
+                if isinstance(exc, Problem):
+                    raise
                 raise Problem(code) from None
             gaps.append(dict(attachment=item.key, reason=code))
             continue
         meta.update(parent=parent, attachment=item.key, role=item.role)
+        if choose_si:
+            results.append((meta, images))
+            continue
         if gaps:
             meta["gaps"] = gaps
         return meta, images
+    if results:
+        hits = [
+            (m, im)
+            for m, im in results
+            if m["view"] != "label_not_located" and m.get("warning") != "label_not_verified_on_page"
+        ]
+        if len(hits) > 1:
+            return dict(
+                parent=parent,
+                at=tag,
+                view="ambiguous_label",
+                retry="attachment",
+                choices=[
+                    {
+                        k: m[k]
+                        for k in ("attachment", "role", "page", "version", "choose_pages")
+                        if k in m
+                    }
+                    for m, _ in hits[:16]
+                ],
+            ), []
+        selected, images = (hits or results)[0]
+        if selected["view"] == "located":
+            # Reopen precisely the matched version after disambiguation, without
+            # rasterizing a stack of unselected supplements.
+            return figure(
+                desk,
+                library,
+                parent,
+                attachment=selected["attachment"],
+                at=at,
+                page=page,
+                version=selected["version"],
+                region=region,
+                edge=edge,
+                row=row,
+                following=following,
+            )
+        return selected, images
     # Prefer the failure of the matching file over errors from other versions.
     for failure in ("locked_or_empty", "invalid_pdf", "evidence_changed"):
         if any(g["reason"] == failure for g in gaps):
@@ -383,7 +556,7 @@ def figure(
     raise Problem("pdf_unavailable")
 
 
-def _figure(library, parent, item, tag, page, version, region, edge, row, following):
+def _figure(library, parent, item, tag, page, version, region, edge, row, following, *, probe=False):
     attachment = item.key
     doc = source_doc(library, parent, item) if tag else None
     if item.docx:
@@ -402,6 +575,8 @@ def _figure(library, parent, item, tag, page, version, region, edge, row, follow
             tag = tag[:-1]
         if tag not in entries:
             return dict(view="label_not_located", labels=list(entries)), []
+        if probe:
+            return dict(view="located", version=item.stamp, at=tag), []
         entry = entries[tag]
         info, image = drawing(item, entry, edge, region)
         if fingerprint(item) != item.stamp:
@@ -426,17 +601,22 @@ def _figure(library, parent, item, tag, page, version, region, edge, row, follow
         stamp = fingerprint(item) if item.pdf else None
         if version is not None and stamp is not None and version != stamp:
             raise Problem("evidence_changed")
-        try:
-            book = stack.enter_context(pdf_open(item))
-        except Problem as exc:
-            if not doc or not tag or version is not None or page:
-                raise
-            b = doc.locate(tag)
-            if caption(b.text) != tag:
-                raise Problem("location_not_found")
-            return dict(view="caption_only", id=b.eid, caption=b.text, reason=str(exc)), []
+        if tag and not item.pdf and doc and not page and version is None:
+            candidates = [p for p in catalog([], doc)[0] if p.tag == tag]
+            if len(candidates) == 1:
+                p = candidates[0]
+                return dict(
+                    view="caption_only", id=p.block.eid, caption=p.text, reason="pdf_unavailable"
+                ), []
+            if len(candidates) > 1:
+                return dict(
+                    view="ambiguous_label",
+                    choices=[dict(id=p.block.eid, preview=p.text[:100]) for p in candidates[:12]],
+                ), []
+            raise Problem("location_not_found")
+        book = stack.enter_context(pdf_open(item))
         if page and page > len(book):
-            raise Problem("invalid_page")
+            raise InvalidPage(len(book))
         tags = {tag}
         if tag:
             kind, num = tag.split()
@@ -444,63 +624,63 @@ def _figure(library, parent, item, tag, page, version, region, edge, row, follow
             tags.add(kind + " " + number)
             if item.role == "supplement":
                 tags.add(kind + " " + (number[1:] if number.startswith("S") else "S" + number))
-        matches = (
-            [v for v in pages(book) if v[1] in tags and (not page or page == v[0] + 1)] if tag else []
-        )
+        found, refs = catalog(book, doc) if tag else ([], {})
+        matches = [p for p in found if p.tag in tags]
+        if any(p.tag == tag for p in matches):
+            matches = [p for p in matches if p.tag == tag]
         meta = dict(parent=parent, attachment=attachment, version=stamp, pages=len(book), at=tag)
-        # Some local parsers recover a standalone caption absent from PDF text.
-        # Only use an explicit PDF page heading; never guess from a mention.
-        if tag and not matches and doc and not page:
-            candidates = [b for b in doc.blocks if caption(b.text) in tags]
-            for block in candidates:
-                m = re.fullmatch(r"PDF (\d+)", block.heading)
-                if m and 1 <= int(m[1]) <= len(book):
-                    matches.append((int(m[1]) - 1, caption(block.text), block.text, None))
-            if not matches and candidates:
-                if len(candidates) == 1:
-                    b = candidates[0]
-                    return dict(**meta, view="caption_only", caption=b.text, id=b.eid, retry="page"), []
-                return dict(
-                    **meta,
-                    view="ambiguous_label",
-                    choices=[dict(id=b.eid, preview=b.text[:100]) for b in candidates[:12]],
-                ), []
-        choices = sorted({m[0] + 1 for m in matches})
-        if len(choices) > 1:
+        choices = sorted({p.page for p in matches if p.page})
+        if page:
+            matches = [p for p in matches if p.page == page]
+            if len(matches) > 1:
+                # A page choice cannot disambiguate two labels printed on the
+                # same sheet. Show the sheet without attributing either caption.
+                meta["warning"] = "ambiguous_label_on_page"
+                matches = []
+        if len(matches) > 1:
             return dict(
                 **meta,
                 view="ambiguous_label",
                 choose_pages=choices,
-                choices=[dict(page=m[0] + 1, preview=m[2][:100]) for m in matches[:16]],
+                choices=[
+                    dict(page=p.page, preview=p.text[:100], **({"id": p.block.eid} if p.block else {}))
+                    for p in matches[:16]
+                ],
             ), []
-        if not matches and not page:
+        if matches and not matches[0].page:
+            p = matches[0]
+            return dict(**meta, view="caption_only", caption=p.text, id=p.block.eid, retry="page"), []
+        if tag and not matches:
+            if choices:
+                meta["choose_pages"] = choices
+            if refs.get(tag):
+                meta["mentioned_on"] = sorted(refs[tag] - set(choices))[:8]
+        if not matches and (not page or probe):
             return dict(**meta, view="label_not_located", retry="page"), []
-        page = page or matches[0][0] + 1
+        page = page or matches[0].page
+        if probe:
+            return dict(**meta, view="located", page=page), []
         source = book[page - 1]
         crop = None
         if len(matches) == 1:
-            _, actual, text, rect = matches[0]
+            plate = matches[0]
+            actual, text, rect = plate.tag, plate.text, plate.rect
             if actual != tag:
                 meta.update(requested=tag, at=actual)
                 tag = actual
-            match = linked(doc, tag, text)
+            match = plate.block
             meta["caption"] = text
-            meta["caption_source"] = "pdf_text_block" if rect else "page_caption"
+            meta["caption_source"] = plate.source
             if match:
                 meta["id"] = match.eid
-                cached = IMAGE.sub("", match.text).strip()
-                if len(cached) > len(text) and tag.startswith("Fig"):
-                    meta.update(caption=cached, caption_source="matched_cache")
             if tag.startswith("Fig") and not item.role == "supplement" and not tag.startswith("Fig S"):
                 crop = graphic(source, rect)
             if doc:
-                kind, num = tag.split()
-                prefix = r"(?:fig(?:ure)?\.?|图)" if kind == "Fig" else r"(?:table|表)"
-                ref = re.compile(prefix + r"\s*" + num + r"(?!\d)", re.I)
+                base = tag.rstrip("abcdefghijklmnopqrstuvwxyz")
                 meta["discussion"] = [
                     dict(id=b.eid, block=b.number)
                     for b in doc.blocks
-                    if b is not match and ref.search(b.text) and not caption(b.text) == tag
+                    if b is not match and base in mentions(b.text) and not caption(b.text)
                 ][:5]
             if row and match and tag.startswith("Table") and not following:
                 selected = table_row(doc, match, row)
@@ -508,7 +688,7 @@ def _figure(library, parent, item, tag, page, version, region, edge, row, follow
                     return dict(**meta, view="row", page=page, row=selected), []
                 meta["warning"] = "row_needs_page_review"
         elif tag:
-            meta["warning"] = "label_not_verified_on_page"
+            meta.setdefault("warning", "label_not_verified_on_page")
         if following:
             crop = None
         if region:
@@ -544,6 +724,20 @@ def deliver(operation, desk, **kw):
         return [TextContent(type="text", text=compact(meta)), *images]
     except Problem as e:
         code = str(e)
+        ranges = {
+            "invalid_limit": ("limit", 1, 8 if kw.get("thumbnails", True) else 32),
+            "invalid_offset": ("offset", 0, None),
+            "invalid_page": ("page", 1, getattr(e, "pages", None)),
+            "invalid_edge": ("edge", 400, 2500),
+        }
+        if code in ranges:
+            parameter, minimum, maximum = ranges[code]
+            error = dict(status="error", error=code, parameter=parameter, min=minimum)
+            if maximum:
+                error["max"] = maximum
+            retry = minimum if (kw.get(parameter) or 0) < minimum else maximum or minimum
+            error["retry_with"] = {parameter: retry}
+            return [TextContent(type="text", text=compact(error))]
     except Exception:
         code = "render_unavailable"
     return [TextContent(type="text", text=compact(dict(status="error", error=code)))]

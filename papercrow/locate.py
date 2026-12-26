@@ -2,6 +2,7 @@
 
 import re
 
+from .desk import range_error
 from .evidence import IMAGE, Document
 from .intent import norm, relevance, terms
 from .lexicon import CONCEPTS
@@ -222,9 +223,17 @@ def locate(
     desk, library, parent, query, attachments=None, limit=1, budget=2000, keywords=(), detail="context"
 ):
     if detail not in ("brief", "context", "passage"):
-        raise Problem("invalid_detail")
-    if not query.strip() or len(query) > 1200 or not 1 <= limit <= 8 or not 200 <= budget <= 6000:
-        raise Problem("invalid_request")
+        return dict(
+            status="error",
+            error="invalid_detail",
+            parameter="detail",
+            allowed=["brief", "context", "passage"],
+            retry_with=dict(detail="context"),
+        )
+    if error := range_error("limit", limit, 1, 8) or range_error("budget", budget, 200, 6000):
+        return error
+    if not query.strip() or len(query) > 1200:
+        return dict(status="error", error="invalid_query", parameter="query", min=1, max=1200)
     items = desk.originals(library, parent, attachments)
     if attachments and not set(attachments).issubset({i.key for i in items}):
         raise Problem("attachment_not_in_item")
@@ -277,6 +286,8 @@ def locate(
             out["more"] = True
             # No silent substitution of a weaker, shorter sentence.
             out["status"] = "needs_budget"
+            if not hits:
+                out["read"] = dict(evidence_id=hit["id"])
             break
         hits.append(hit)
     if not ranked:
@@ -309,5 +320,8 @@ def locate(
         ):
             out["missing"] = "post_action_not_located"
     if len(compact(out)) > budget:
-        return dict(status="needs_budget", hits=[], more=True)
+        result = dict(status="needs_budget", hits=[], more=True)
+        if ranked:
+            result["read"] = dict(evidence_id=ranked[0][1]["id"])
+        return result
     return out

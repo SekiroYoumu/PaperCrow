@@ -7,9 +7,9 @@
 
 PaperCrow 让你和科研 Agent 共用一座 Zotero 书架。你和 Agent 留在白板前，纸鸦去书架间翻找，带回几行原文、一张图，偶尔还有一条谁都没想到的线索。
 
-**[下载 PaperCrow 0.7.0 · Windows x64](https://github.com/SekiroYoumu/PaperCrow/releases/download/v0.7.0/PaperCrow-0.7.0-win64.xpi)**　·　[安装图解](START_HERE.md)　·　[设置与授权](docs/options.md)　·　[给 Agent 的一页纸](docs/agent.md)　·　[MCP 用法](USAGE.md)
+**[下载 PaperCrow 0.8.0 · Windows x64](https://github.com/SekiroYoumu/PaperCrow/releases/download/v0.8.0/PaperCrow-0.8.0-win64.xpi)**　·　[安装图解](START_HERE.md)　·　[设置与授权](docs/options.md)　·　[给 Agent 的一页纸](docs/agent.md)　·　[MCP 用法](USAGE.md)
 
-**0.7.0 · 全库可检索，按需阅读。** 几年前收进 Zotero、装上纸鸦后还没点开过的论文，现在也能从对话里找回来了。
+**0.8.0 · 觅食。** 有一个问题，还不知道该读哪篇？试试对 Agent 说「我记得有人把粒径和配方画在一张图上，帮我找几种画法」。`forage` 从本机书架找线索。经你授权，阅读模型第一轮挑出值得追的词，第二轮对照原文选出最多六条线索。选好以后，再摊开原图。[了解觅食的用法和授权范围](USAGE.md#还不知道该读哪篇)。
 
 ## 校门口的那棵树
 
@@ -63,7 +63,7 @@ PaperCrow 想接下的，就是这句“我去翻篇文章”。
 
 ### 第一次接入
 
-**v0.7.0 · Windows 64 位 · Zotero 10**　[一页安装说明](START_HERE.md) · [条目侧栏实拍](assets/zotero-release.png)
+**v0.8.0 · Windows 64 位 · Zotero 10**　[一页安装说明](START_HERE.md) · [条目侧栏实拍](assets/zotero-release.png)
 
 1. **装上纸鸦。** 在 Zotero 的插件管理器里从文件安装下载的 `.xpi`。保留「按需阅读」，点「开始使用」。无需安装 Python 或准备模型密钥。
 2. **接上 Agent。** 在「Zotero 设置 → PaperCrow → Agent 连接」选择客户端、填写项目、确认本地授权。未列出的本机客户端可选「其他 Agent」生成连接提示词。
@@ -71,7 +71,7 @@ PaperCrow 想接下的，就是这句“我去翻篇文章”。
 
 > 请用 PaperCrow 在我的 Zotero 里找《论文题名》。如果本机有 PDF，把第一页打开给我看看。
 
-**从旧版升级**　用同样的方式覆盖安装，再刷新一次客户端的 MCP 连接。纸鸦会自动补齐本机题录。已有本地查阅权限的 Agent 也能搜到这些文献，请在「Agent 连接」核对授权。以前开启的自动预读只对以后新增的文献生效。
+**从旧版升级**　用同样的方式覆盖安装，再刷新一次客户端的 MCP 连接。纸鸦会自动补齐本机题录。已有本地查阅权限的 Agent 也能搜到这些文献，请在「Agent 连接」核对授权。从 0.7.0 升级后，旧连接的觅食只查本机。要让阅读模型协助选文，请到「管理」中核对并确认新的送读范围。
 
 ### 书架整理到哪一步
 
@@ -93,7 +93,7 @@ PaperCrow 想接下的，就是这句“我去翻篇文章”。
 
 [**Usage · 接口与调用方法**](USAGE.md) · [一页速查](docs/agent.md)
 
-从 `reader_status` 确认权限。用 `recall` 找论文，看一眼这次查了多少题录、其中多少已有可查文字。知道页码就用 `figure` 看原页。查事实用 `locate` 找原句，再用 `read` 核对上下文。回来的时候，告诉我们证据在哪里，还有哪一处没看清。
+从 `reader_status` 确认权限。想探索陌生问题或跨论文找图，用 `forage(question)`。有明确检索词时用 `recall` 找论文，看一眼这次查了多少题录、其中多少已有可查文字。知道页码就用 `figure` 看原页。查事实用 `locate` 找原句，再用 `read` 核对上下文。回来的时候，告诉我们证据在哪里，还有哪一处没看清。
 
 假如你在找答案的路上，瞥见一个我们俩都漏掉的对照，记得顺路捎回来。
 

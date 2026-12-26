@@ -22,6 +22,7 @@ from .desk import Desk
 from .evidence import Document, unpack
 from .handoff import Handoffs
 from .index import path_for, sync_metadata
+from .mineru_queue import upload_guard
 from .model import ChatReader
 from .nest import Nest, fingerprint
 from .notes import Notes, cited_ids
@@ -29,8 +30,9 @@ from .pairing import save_json
 from .providers import DEEPSEEK, compatible_target, loopback, service
 from .reader import DEFAULT_CHARS, MAX_CHARS, Reading, compact, is_overview
 from .server import create_server
-from .shelf import LIB, Catalog, Shelf, outdated_excerpt
+from .shelf import LIB, Catalog, Shelf, outdated_excerpt, same_sources
 from .source import KEY, MinerU, Problem
+from .work_queue import CardWindow, take_jobs
 
 
 def load(path, default=None):
@@ -80,13 +82,17 @@ class Home:
         # The old checkbox only authorized future additions.
         self.settings.setdefault("existing", "demand")
         self.settings.setdefault("incoming", "cards" if self.settings["auto"] else "demand")
+        self.settings.setdefault("inferred_incoming", False)
+        self.settings.setdefault("inferred_existing", False)
         self.settings.setdefault("paused", False)
         self.baseline = set(self.settings.get("baseline", ()))
         self.settings.setdefault("profiles", [])
         self.settings.setdefault("manual_cards", False)
         self.settings.setdefault("mineru_upload", False)
         self.grant_lock = threading.RLock()
-        self.working = None
+        self.active = {}
+        self.window = CardWindow()
+        self.preauthorized = {}
         self.grants = load(root / "grants.json", {})
         self.retired = load(root / "retired.json", {})
         initial = context(root)
@@ -197,6 +203,16 @@ class Home:
         else:
             reason, hint = None, None
         reader.delegation = dict(delegation=mode, reason=reason, next_step=hint)
+        # Prior grants only mentioned selected papers. Do not silently widen their scope.
+        reader.delegation["forage"] = dict(
+            allowed=bool(not reason and mode in ("once", "always") and grant.get("forage") is True),
+            sends="问题、候选题名、卡片短摘和个人库正文或 SI 选段，使用临时编号。按账户计费。",
+            max_calls=2,
+            total_chars=reader.max_chars,
+            timeout_seconds=min(reader.timeout, 60),
+        )
+        if not reason and not reader.delegation["forage"]["allowed"]:
+            reader.delegation["forage"]["next_step"] = "原授权不含觅食。可在 Agent 连接 → 管理中核对并重新授权。"
         if not reason and mode in ("once", "always"):
             reader.delegation.update(scope="agent_selected_personal_main_or_SI")
         if reason:
@@ -700,6 +716,7 @@ class Home:
                     grant,
                     delegate=mode != "off",
                     delegation=mode,
+                    forage=mode != "off" and c.get("forage") is True,
                     target=current,
                     max_chars=self.settings["max_chars"],
                 ),
@@ -753,6 +770,7 @@ class Home:
                 grant["target"] = current
                 if c.get("delegation") == "always":
                     grant["delegation"] = "always"
+                    grant["forage"] = c.get("forage") is True
             if any(
                 g["client"] == client
                 and bool(g.get("manual")) == manual
@@ -856,12 +874,27 @@ class Home:
                 ):
                     raise Problem("confirm_auto")
             approved = {}
+            bulk = existing == "cards" and c.get("confirm_existing") is True
             if existing == "cards":
                 approved = self.settings.get("approved_files", {})
-                if c.get("confirm_existing") is True and isinstance(c.get("files"), dict):
-                    approved = c["files"]
+                if bulk:
+                    if not isinstance(c.get("files"), dict):
+                        raise Problem("confirm_auto")
+                    # The preview excludes existing AI leaves. Do not give the worker
+                    # permission to bill those versions even if a role changes later.
+                    approved = self.missing_cards(c["files"])
                 elif target != current or self.settings["existing"] != "cards":
                     raise Problem("confirm_auto")
+
+            # Old confirmations covered labelled attachments only. A plain settings
+            # save, restarting or upgrading must never widen either permission.
+            def inferred(cohort, enabled, confirmed):
+                if not enabled:
+                    return False
+                if confirmed:
+                    return c.get("confirm_inferred") is True
+                return self.settings.get("inferred_" + cohort, False)
+
             updated = dict(
                 self.settings,
                 manual_cards=options["reader"] is True
@@ -875,11 +908,15 @@ class Home:
                 auto=automatic,
                 existing=existing,
                 incoming=incoming,
+                inferred_existing=inferred("existing", existing == "cards", bulk),
+                inferred_incoming=inferred(
+                    "incoming", incoming == "cards", c.get("confirm_auto") is True
+                ),
                 approved_files=approved,
                 baseline=c.get("baseline", self.settings.get("baseline", [])),
             )
             save_json(self.root / "settings.json", updated)
-            if any(
+            if bulk or any(
                 updated.get(k) != self.settings.get(k)
                 for k in ("existing", "incoming", "approved_files", "parser", "baseline")
             ):
@@ -887,9 +924,20 @@ class Home:
                 self.revision.clear()
                 with closing(self.nest.connect()) as db, db:
                     db.execute("UPDATE catalog_state SET revision='0'")
-                    if updated["approved_files"] != self.settings.get("approved_files", {}):
-                        db.execute(
-                            "UPDATE catalog_state SET revision='0', policy='' WHERE cohort='existing'"
+                    if bulk:
+                        # A deliberate refill must retry failed and local-only leaves
+                        # even when policy, file stamps and model have not changed.
+                        db.executemany(
+                            """DELETE FROM card_sends WHERE parent=? AND key IN (?, '*') AND NOT EXISTS
+                            (SELECT 1 FROM jobs WHERE jobs.parent=card_sends.parent
+                            AND state IN ('pending','running'))""",
+                            ((parent, key) for parent, files in approved.items() for key in files),
+                        )
+                        db.executemany(
+                            """UPDATE catalog_state SET policy='' WHERE parent=? AND NOT EXISTS
+                            (SELECT 1 FROM jobs WHERE jobs.parent=catalog_state.parent
+                            AND state IN ('pending','running'))""",
+                            ((key,) for key in approved),
                         )
             self.settings = updated
             self.nest.settings["parser"] = self.settings["parser"]
@@ -941,6 +989,7 @@ class Home:
                     raise Problem("card_pending")
                 self.shelf.enqueue(parent, job[1], True)
                 self.uploads[parent] = {item.key: c["stamp"]}
+                self.preauthorized[parent] = bool(c.get("preauthorized"))
             return "已提交这份附件的解析请求"
         if action == "make_card":
             if c.get("preauthorized") and not self.settings["manual_cards"]:
@@ -992,6 +1041,7 @@ class Home:
                         raise Problem("select_again")
                 self.shelf.enqueue(parent, job[1], True, local_on_restart=True)
                 self.manual[parent] = scope
+                self.preauthorized[parent] = bool(c.get("preauthorized"))
                 self.manual_limits[parent] = budget
                 self.manual_targets[parent] = current
                 if "retry_si" in c:
@@ -1162,23 +1212,38 @@ class Home:
                 p["drafts"].append(dict(draft, id=file.stem))
         return p
 
-    def card_estimate(self, files):
-        """Conservative call bound, one request per unhandled local attachment."""
-        skipped = set()
+    def missing_cards(self, files):
+        """Use the same version checks for preview, confirmation and refill."""
+        missing = {p: dict(keys) for p, keys in files.items() if keys}
         with closing(self.nest.connect()) as db:
             rows = db.execute("""SELECT parent,key,stamp FROM leaves JOIN leaf_stamps USING(parent,key)
                 WHERE json_extract(payload,'$.model') NOT IN ('local_excerpt','off','')""")
             for parent, key, stamp in rows:
-                if stamp and key in files.get(parent, {}) and files[parent][key] == json.loads(stamp):
-                    skipped.add((parent, key))
-        return dict(
-            skip=sum(all((p, k) in skipped for k in keys) for p, keys in files.items()),
-            calls=sum(len(keys) for keys in files.values()) - len(skipped),
-        )
+                if (
+                    stamp
+                    and key in missing.get(parent, {})
+                    and missing[parent][key] == json.loads(stamp)
+                ):
+                    del missing[parent][key]
+                    if not missing[parent]:
+                        del missing[parent]
+        return missing
+
+    def card_estimate(self, files):
+        """Conservative call bound, one request per unhandled local attachment."""
+        missing = self.missing_cards(files)
+        return dict(skip=len(files) - len(missing), calls=sum(map(len, missing.values())))
 
     def queue_status(self):
+        from .inventory import card_progress
+
         with self.queue_lock:
-            active = self.working
+            active = min(
+                self.active.values(),
+                key=lambda job: job.lane not in ("foreground", "upload"),
+                default=None,
+            )
+            running = len(self.active)
             pending = set(self.manual) | set(self.identifications)
         with closing(self.nest.connect()) as db:
             waiting, automatic = db.execute("""SELECT count(*),count(CASE WHEN
@@ -1189,12 +1254,15 @@ class Home:
         title = ""
         if active:
             try:
-                title = self.catalog.record(active[0]).get("title", "")
+                title = self.catalog.record(active.key).get("title", "")
             except Problem:
                 pass
+        stats, _ = card_progress(self.nest)
         return dict(
+            **stats,
             title=title,
-            mode=active[1] if active else "",
+            mode=active.mode if active else "",
+            running=running,
             manual=len(pending),
             automatic=automatic,
             waiting=waiting,
@@ -1202,107 +1270,147 @@ class Home:
             scan=load(self.root / "scan.json", {}),
         )
 
-    def next_job(self, selected):
-        # Foreground actions also work while the background queue is paused.
-        with closing(self.nest.connect()) as db:
-            for key in [*self.priority, *self.manual, *self.uploads, *self.identifications]:
-                if db.execute(
-                    "SELECT 1 FROM jobs WHERE parent=? AND state='pending'", (key,)
-                ).fetchone():
-                    self.priority.pop(key, None)
-                    return key
-                self.priority.pop(key, None)
-            row = db.execute(
-                """SELECT parent FROM jobs WHERE state='pending'
-                AND (NOT ? OR json_extract(details,'$.policy') IS NULL)
-                ORDER BY parent=? DESC,rowid LIMIT 1""",
-                (self.settings["paused"], selected),
-            ).fetchone()
-            return row[0] if row else None
-
     def work(self):
-        while not self.stop.wait(0.2):
-            try:
-                current = context(self.root)
-                if current.get("closed") or current.get("session") != self.session or expired(self.root):
-                    continue
-                with self.queue_lock:
-                    key = self.next_job(current.get("parent", ""))
-                    if not key:
+        # Admit only jobs that can start now. Never leave hundreds of authorized
+        # requests waiting inside an executor after a policy or session change.
+        threads = set()
+        try:
+            while not self.stop.wait(0.2):
+                try:
+                    current = context(self.root)
+                    if (
+                        current.get("closed")
+                        or current.get("session") != self.session
+                        or expired(self.root)
+                    ):
                         continue
-                    manual = self.manual.pop(key, None)
-                    ceiling = self.manual_limits.pop(key, None)
-                    target = self.manual_targets.pop(key, DEEPSEEK)
-                    retry_si = self.retry_si.pop(key, None)
-                    upload = self.uploads.pop(key, None)
-                    identify = self.identifications.pop(key, None)
-                    job = self.nest.one("SELECT revision,details FROM jobs WHERE parent=?", (key,))
-                    details = json.loads(job[1])
-                    cohort = details.get("cohort")
-                    settings = self.settings
-                    auto = (
-                        details.get("policy") == "cards"
-                        and settings.get(cohort) == "cards"
-                        and not settings["paused"]
-                    )
-                    if details.get("policy"):
-                        # Do not let a superseded job consume the next revision's consent.
-                        record = self.catalog.record(key)
-                        if (
-                            self.cohort(key, record) != cohort
-                            or settings.get(cohort) != details["policy"]
-                        ):
-                            self.revision.pop(key, None)
-                            continue
-                        if not auto and details["policy"] == "cards" and settings["paused"]:
-                            self.defer_policy(key)
-                    self.working = (key, "manual" if manual or identify else "auto" if auto else "local")
-                reader = None
-                if manual or identify:
-                    reader = self.reader(True, ceiling, target=target)
-                elif auto:
-                    reader = self.reader(True, target=settings["target"])
+                    threads = {t for t in threads if t.is_alive()}
+                    with self.queue_lock:
+                        for job in take_jobs(self, current.get("parent", "")):
+                            self.active[job.key] = job
+                            thread = threading.Thread(target=self.run_job, args=(job,), daemon=True)
+                            thread.start()
+                            threads.add(thread)
+                except (OSError, sqlite3.OperationalError, Problem):
+                    self.stop.wait(1)
+        finally:
+            # Keep shutdown inside the six-second deadline for a successor.
+            deadline = time.monotonic() + 2
+            for thread in threads:
+                thread.join(max(0, deadline - time.monotonic()))
 
-                    def guard():
-                        now = self.settings
-                        ctx = context(self.root)
-                        if (
-                            self.catalog.record(key) != record
-                            or self.cohort(key, record) != cohort
-                            or now["paused"]
-                            or not now["reader"]
-                            or now.get(cohort) != "cards"
-                            or now["target"] != settings["target"]
-                            or now["max_chars"] < reader.max_chars
-                            or now.get("approved_files") != settings.get("approved_files")
-                            or self.stop.is_set()
-                            or ctx.get("closed")
-                            or ctx.get("session") != self.session
-                            or expired(self.root)
-                        ):
-                            if now["paused"]:
-                                self.defer_policy(key)
-                            raise Problem("delegation_changed")
-
-                    reader.before_call = guard
-                    if cohort == "existing":
-                        reader.approved_files = settings.get("approved_files", {}).get(key, {})
-                if self.settings["parser"] != "mineru":
-                    upload = None
-                self.shelf.run(
-                    key,
-                    reader if reader and reader.model else None,
-                    confirmed=manual,
-                    retry_si=retry_si,
-                    upload=upload,
-                    identify=identify,
-                    expected=tuple(job),
+    def run_job(self, job):
+        try:
+            self.process_job(job)
+        except (OSError, sqlite3.OperationalError, Problem):
+            with closing(self.nest.connect()) as db, db:
+                db.execute(
+                    """UPDATE jobs SET state='retry',details=? WHERE parent=?
+                    AND state IN ('pending','running') AND revision=? AND details=?""",
+                    (compact(dict(error="processing_failed")), job.key, *job.expected),
                 )
-                self.changed.set()
-            except (OSError, sqlite3.OperationalError, Problem):
-                self.stop.wait(1)
-            finally:
-                self.working = None
+        finally:
+            with self.queue_lock:
+                self.active.pop(job.key, None)
+            self.changed.set()
+
+    def process_job(self, job):
+        key = job.key
+        settings = job.settings
+        details = json.loads(job.expected[1])
+        cohort = details.get("cohort")
+        automatic = job.mode == "auto"
+        record = self.catalog.record(key)
+        if details.get("policy"):
+            if (
+                self.cohort(key, record) != cohort
+                or self.settings.get(cohort) != details["policy"]
+                or settings.get(cohort) != details["policy"]
+            ):
+                self.revision.pop(key, None)
+                return
+            if self.settings["paused"] and not settings["paused"]:
+                return
+            if not automatic and details["policy"] == "cards":
+                self.defer_policy(key)
+
+        def check_session():
+            ctx = context(self.root)
+            if (
+                self.stop.is_set()
+                or ctx.get("closed")
+                or ctx.get("session") != self.session
+                or expired(self.root)
+            ):
+                raise Problem("background_paused" if automatic else "delegation_changed")
+            if not same_sources(self.catalog.record(key), record) or not self.nest.one(
+                "SELECT 1 FROM jobs WHERE parent=? AND revision=? AND details=? AND state='running'",
+                (key, *job.expected),
+            ):
+                raise Problem("delegation_changed")
+
+        def check_upload():
+            check_session()
+            now = self.settings
+            if now["parser"] != "mineru" or job.preauthorized and not now.get("mineru_upload"):
+                raise Problem("delegation_changed")
+            for item in self.nest.members(LIB, key):
+                if (
+                    item.key in job.upload
+                    and item.pdf
+                    and item.role in ("main", "supplement")
+                    and fingerprint(item) == job.upload[item.key]
+                ):
+                    return
+            raise Problem("evidence_changed")
+
+        reader = None
+        if job.manual or job.identify or automatic:
+            target = settings["target"] if automatic else job.target
+            reader = self.reader(True, job.ceiling, target=target)
+
+            def guard():
+                check_session()
+                now = self.settings
+                if not now["reader"] or now["target"] != target or now["max_chars"] < reader.max_chars:
+                    raise Problem("delegation_changed")
+                if not automatic:
+                    if job.preauthorized and not now.get("manual_cards"):
+                        raise Problem("delegation_changed")
+                    return
+                if now["paused"]:
+                    raise Problem("background_paused")
+                if (
+                    self.cohort(key, record) != cohort
+                    or now.get(cohort) != "cards"
+                    or now.get("inferred_" + cohort) != settings.get("inferred_" + cohort)
+                    or reader.max_chars > settings["max_chars"]
+                ):
+                    raise Problem("delegation_changed")
+
+            reader.before_call = guard
+            if automatic:
+                if target == DEEPSEEK:
+                    reader.card_window = self.window
+                reader.allow_inferred = settings.get("inferred_" + cohort) is True
+                if cohort == "existing":
+                    reader.approved_files = settings.get("approved_files", {}).get(key, {})
+                    reader.current_files = lambda: self.settings.get("approved_files", {}).get(key, {})
+
+        with upload_guard(check_upload if job.upload else None, stop=self.stop):
+            result = self.shelf.run(
+                key,
+                reader if reader and reader.model else None,
+                confirmed=job.manual,
+                retry_si=job.retry_si,
+                upload=job.upload if self.settings["parser"] == "mineru" else None,
+                identify=job.identify,
+                expected=job.expected,
+            )
+        if details.get("policy") and result and result.get("error") == "source_changed_during_sync":
+            # Edits during FTS publication roll back the snapshot. Rebuild it
+            # from the saved leaves, even when the attachment stamps are unchanged.
+            self.defer_policy(key)
 
     def cohort(self, key, record):
         if record.get("deleted"):
@@ -1316,9 +1424,11 @@ class Home:
         return "incoming"
 
     def defer_policy(self, key):
-        # Local work can finish during a pause. Reconcile the missing card on resume.
+        # Foreground text can finish before the policy runs, including during a pause.
         with closing(self.nest.connect()) as db, db:
             db.execute("UPDATE catalog_state SET revision='0',policy='' WHERE parent=?", (key,))
+        if not self.settings["paused"]:
+            self.revision.pop(key, None)
 
     def sync_catalog(self):
         # The durable cursor is committed only after publishing the searchable batch.
@@ -1345,6 +1455,11 @@ class Home:
         with self.queue_lock, closing(self.nest.connect()) as db, db:
             for key, record in records.items():
                 revision = str(changes[key])
+                if key in self.active:
+                    # Preserve the old claim until its last checkpoint. Reconcile the
+                    # changed membership (including deletions) on the next scan.
+                    deferred.add(key)
+                    continue
                 cohort = self.cohort(key, record)
                 policy = self.settings.get(cohort, "demand")
                 files = record.get("files", [])
@@ -1388,15 +1503,24 @@ class Home:
         self.changed.set()
 
     def watch(self, session=None):
+        from .pdf_workers import PDFWorkers
+
         self.session = context(self.root).get("session") if session is None else session
+        pool = PDFWorkers()
+        self.nest.settings["pdf_workers"] = pool
+        self.dispatcher = None
         try:
             self._watch()
         finally:
             self.stop.set()
+            pool.close()
+            if self.dispatcher:
+                self.dispatcher.join(2.5)
 
     def _watch(self):
         threading.Thread(target=self.listen, daemon=True).start()
-        threading.Thread(target=self.work, daemon=True).start()
+        self.dispatcher = threading.Thread(target=self.work, daemon=True)
+        self.dispatcher.start()
         last = None
         stale_since = None
         last_touch = 0
@@ -1501,6 +1625,7 @@ class Home:
                         "auto",
                         "existing",
                         "incoming",
+                        "inferred_incoming",
                         "paused",
                         "manual_cards",
                         "mineru_upload",

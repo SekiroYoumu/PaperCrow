@@ -409,6 +409,7 @@ async function publish(key) {
     title: item.getField("title", false, true) || files[0]?.filename || "",
     date: item.getField("date", false, true) || "",
     doi: item.getField("DOI") || "",
+    journal: item.getField("publicationTitle") || "",
     abstract: item.getField("abstractNote") || "",
     authors: shelfAuthors(item),
     tags: tags.filter((t) => !t.type).map((t) => t.tag),
@@ -1227,13 +1228,12 @@ function draw(body) {
     small(box, "没有找到可用的正文。请检查正文 PDF 是否已添加。");
   if (trouble.includes("reader_failed")) {
     const reasons = Object.values(p.reader_errors || {});
-    const reason = reasons.includes("model_unauthorized")
-      ? "请检查阅读模型的 API Key 和访问权限。"
-      : reasons.some((v) => ["invalid_card", "invalid_terms", "unseen_evidence"].includes(v))
-        ? "模型返回的格式或引文未通过核对。"
-        : reasons.includes("model_rate_limited")
-          ? "模型请求过于频繁，请稍后重试。"
-          : "请稍后重试。";
+    let reason = "请稍后重试。";
+    if (reasons.includes("card_unconfirmed")) reason = "上次请求的结果未知，重试可能再次计费。";
+    else if (reasons.includes("model_unauthorized")) reason = "请检查阅读模型的 API Key 和访问权限。";
+    else if (reasons.some((v) => ["invalid_card", "invalid_terms", "unseen_evidence"].includes(v)))
+      reason = "模型返回的格式或引文未通过核对。";
+    else if (reasons.includes("model_rate_limited")) reason = "模型请求过于频繁，请稍后重试。";
     small(
       box,
       (!local && failedSI.length ? "正文卡片已保留，补充材料未读完。" : "本次阅读未完成。") + reason,
@@ -1486,7 +1486,7 @@ function promptFor(grant) {
       ".json。找不到或不唯一就停下来，请我在纸鸦中复制 MCP 配置。不要读取其他项目或凭据。",
     "这是本机 stdio MCP 服务。核对 command 是同一纸鸦目录的 app\\python.exe，args 依次为 -I、-m、papercrow.bridge、该目录和连接编号。只取这条 papercrow 配置。不要把路径和编号发到外部。",
     "优先用客户端提供的 MCP 设置工具。若使用 ACP，由宿主在 session/new 的 mcpServers 数组中传入 name 为 papercrow、原 command 和 args、env 为空数组的条目。若宿主不支持，请说明需要我在哪里配置。",
-    "保留现有服务，不覆盖同名连接。刷新 MCP 后只调用 reader_status 验证，报告是否连通，仅在我提出研究任务后，按 reader_status 中的委托范围使用 ask 和 ask_many。",
+    "保留现有服务，不覆盖同名连接。刷新 MCP 后只调用 reader_status 验证，报告是否连通，仅在我提出研究任务后，按 reader_status 中的授权使用 forage、ask 和 ask_many。",
   ].join("\n");
 }
 function renderAgents() {
@@ -1503,7 +1503,7 @@ function renderAgents() {
   const terms = reader
     ? "可按研究任务选择个人库正文和补充材料，向 " +
       destination(target) +
-      " 发送问题、脱敏选段和临时编号。每次最多 10 篇，每篇两次调用合计最多 " +
+      " 发送问题与脱敏选段。委托读每批最多 10 篇。觅食还可发送候选题名和卡片短摘。每篇委托或整次觅食最多 2 次调用，合计最多 " +
       chars(limit) +
       " 字符，按账户计费。"
     : "请先在「解析与阅读」启用阅读模型。";
@@ -1581,11 +1581,12 @@ function renderAgents() {
         .filter(Boolean)
         .join("　"),
     );
-    label(manage, "委托阅读 · ask / ask_many");
+    label(manage, "委托阅读 · ask / ask_many / forage");
     if (grant.delegate && changed)
       small(manage, "此前授权给 " + destination(grant.target || defaultTarget), "warning");
     small(manage, terms);
-    small(manage, "一次委托包括下一次实际送读的一篇或一批论文。");
+    if (grant.delegate && !grant.forage) small(manage, "原授权不含觅食。重新授权前，觅食仅检索本机。");
+    small(manage, "一次授权用于下一次实际送读的单篇、批次或觅食。");
     for (const [mode, title] of [
       ["once", "允许下一次"],
       ["always", "始终允许"],
@@ -1598,6 +1599,7 @@ function renderAgents() {
           status.textContent = await command("manage_reader", {
             id: grant.id,
             mode,
+            forage: mode !== "off",
             confirm: true,
             target,
             max_chars: limit,
@@ -1920,25 +1922,42 @@ function paintQueue(panel) {
   const q = view.queue || {};
   const pause = panel.querySelector("#pc-pause");
   if (pause) pause.textContent = view.settings.paused ? "继续" : "暂停";
-  const text = [
-    (view.settings.paused ? "已暂停 · " : "") + "可查题录 " + (q.indexed || 0) +
-      (q.scan?.total != null ? " / " + q.scan.total : "") + " 篇",
-    q.waiting && "待处理 " + q.waiting + " 篇",
-    q.mode &&
-      (q.mode === "manual" ? "正在建卡" : q.mode === "auto" ? "正在检查预读条件" : "本机处理中") +
-        " · " +
-        q.title,
-    q.manual && "手动建卡待处理 " + q.manual + " 篇（可能计费）",
+  const line = (parts) => parts.filter(Boolean).join("　");
+  const coverage = line([
+    "可查题录 " + (q.indexed || 0) + (q.scan?.total != null ? " / " + q.scan.total : ""),
+    "可查文字 " + (q.fulltext ?? "…"),
+    "正文 AI 卡 " + (q.ai ?? "…"),
+    q.failed && "建卡失败 " + q.failed,
+    q.review && "待补齐 " + q.review,
+  ]);
+  const work = line([
+    view.settings.paused && "后台已暂停",
+    q.running > 1
+      ? "处理中 " + q.running
+      : q.mode && (q.mode === "manual" ? "正在建卡" : q.mode === "auto" ? "正在预读" : "本机处理中"),
+    q.waiting && "待处理 " + q.waiting,
+    (q.manual || q.automatic || q.mode === "auto" || q.mode === "manual") && "建卡可能计费",
+    view.settings.existing === "cards" && (q.failed || q.review) && "解析与阅读 → 补齐 AI 卡片",
+  ]);
+  const text = [coverage, work].filter(Boolean).join("\n");
+  const title = [
+    q.title,
+    q.excerpt != null && "仅本机摘录 " + q.excerpt + " 篇",
+    q.manual && "手动建卡待处理 " + q.manual + " 篇",
     q.automatic && "后台待检查 " + q.automatic + " 篇，缺卡且附件明确时才可能计费",
   ]
     .filter(Boolean)
-    .join("　");
-  node.hidden = !text;
-  if (node.textContent !== text) node.textContent = text;
+    .join("\n");
+  if (node.textContent === text && node.title === title) return;
+  node.textContent = text;
+  node.title = title;
+  PC.directoryUpdates?.get(node)?.();
 }
 function directoryPage(panel, status) {
   const queue = el(panel, "div", "", "display:flex;align-items:center;gap:10px;");
-  small(queue, "").id = "pc-queue";
+  const summary = small(queue, "");
+  summary.id = "pc-queue";
+  summary.style.whiteSpace = "pre-line";
   button(queue, "暂停", async () => {
     status.textContent = await command("pause", { paused: !view.settings.paused });
   }, "pause");
@@ -1971,7 +1990,7 @@ function directoryPage(panel, status) {
   const tree = el(grid, "div", "", "", "tree");
   const right = el(grid, "div", "", "", "papers");
   const bottom = el(panel, "div", "", "", "pagination");
-  counts.title = "个人库中带 PDF 的文献，含子分类。可同时有多种记录。";
+  counts.title = "当前范围内有本机提取、云解析或 AI 记录的文献，含子分类。一篇可有多种记录。";
   function dot(parent, flag) {
     const mark = el(parent, "i");
     mark.className = "pc-dot pc-" + flag;
@@ -2044,6 +2063,7 @@ function directoryPage(panel, status) {
       el(b, "b", (recordLabels[flag] || "全部") + " " + count);
     }
     const rows = scope.filter((r) => !filter || r.flags.includes(filter));
+    page = Math.min(page, Math.max(0, Math.ceil(rows.length / pageSize) - 1));
     rows.sort((a, b) =>
       order.value === "title"
         ? a.title.localeCompare(b.title)
@@ -2053,7 +2073,7 @@ function directoryPage(panel, status) {
     const head = el(right, "div");
     head.className = "pc-paper pc-head";
     for (const text of ["状态", "标题", "作者", "年份"]) el(head, "div", text);
-    if (!rows.length) small(right, scope.length ? "没有符合此状态的文献。" : "暂无匹配的 PDF。");
+    if (!rows.length) small(right, scope.length ? "没有符合此状态的文献。" : "暂无匹配的文献。");
     for (const r of rows.slice(page * pageSize, (page + 1) * pageSize)) {
       const line = el(right, "div");
       line.className = "pc-paper";
@@ -2091,6 +2111,10 @@ function directoryPage(panel, status) {
       children.className = "pc-children";
       const issue = {
         roles: "需要辨认正文与补充材料",
+        candidate: "需要重新确认自动建卡范围",
+        invalid_card: "模型回复未通过卡片格式校验",
+        unconfirmed: "上次请求结果未知，重试可能再次计费",
+        changed: "附件版本已变化，请核对后再建卡",
         reader: "阅读未完成，可在侧栏重试",
         missing: "部分 PDF 未下载到本机",
         parser: "MinerU 解析未完成",
@@ -2158,23 +2182,54 @@ function directoryPage(panel, status) {
       ).disabled = (page + 1) * pageSize >= rows.length;
     }
   }
-  async function load() {
-    if (loading) return;
+  // The queue is live, but inventory is a snapshot. Coalesce progress updates,
+  // including the last one if a previous inventory request is still in flight.
+  let dirty = false,
+    scheduled = null,
+    lastLoad = 0;
+  const visible = () => !stopping && panel.isConnected && !panel.hidden;
+  function schedule() {
+    if (!dirty || loading || scheduled !== null || !visible()) return;
+    scheduled = setTimeout(() => {
+      scheduled = null;
+      if (visible()) load(true);
+    }, Math.max(0, lastLoad + 4000 - Date.now()));
+  }
+  // render() addresses the settings root, while this pane may be replaced.
+  (PC.directoryUpdates ??= new WeakMap()).set(summary, () => {
+    dirty = true;
+    schedule();
+  });
+  async function load(background = false) {
+    if (loading) {
+      dirty = true;
+      return;
+    }
+    if (scheduled !== null) clearTimeout(scheduled);
+    scheduled = null;
+    dirty = false;
     loading = refresh.disabled = true;
-    counts.textContent = "正在读取本机记录…";
+    if (!background) counts.textContent = "正在读取本机记录…";
     try {
       data = await directoryData();
-      if (!panel.isConnected) return;
+      if (!visible()) return;
+      const treeTop = tree.scrollTop;
+      const paperTop = right.scrollTop;
       if (selected > 0 && !data.folders.some((c) => c.id === selected)) selected = 0;
       drawTree();
-      filterRows();
-      if (!panel.hidden)
+      paint();
+      tree.scrollTop = treeTop;
+      right.scrollTop = paperTop;
+      if (!background)
         status.textContent = data.incomplete ? "部分短笺记录暂时无法读取，稍后可刷新。" : "";
     } catch (e) {
+      if (!visible()) return;
       counts.textContent = "读取失败，请刷新";
-      if (!panel.hidden) status.textContent = e.message;
+      if (!background) status.textContent = e.message;
     } finally {
       loading = refresh.disabled = false;
+      lastLoad = Date.now();
+      schedule();
     }
   }
   return load;
@@ -2414,6 +2469,12 @@ function settingsPage(panel, status, first) {
   const existing = field(depth, "已有文献", "existing", settings.existing || "demand", levels);
   const incoming = field(depth, "以后新增", "incoming", settings.incoming || "demand", levels);
   const localHint = small(panel, "");
+  // A pre-0.7.1 perpetual grant is narrower. Leave it alone unless the user
+  // explicitly opts in, independently of a one-off refill of existing papers.
+  const extend = !first && settings.incoming === "cards" && !settings.inferred_incoming
+    ? check(panel, "extend-incoming", "以后新增也送读唯一正文候选和本机识别的补充材料（保存时确认）")
+    : null;
+  if (extend) extend.onchange = edited;
   const wantsAI = () => [existing, incoming].some((field) => field.value === "cards");
   const parser = choice(panel, "PDF 解析", "parser", settings.parser, [
     ["embedded", "本机提取文字"],
@@ -2456,6 +2517,8 @@ function settingsPage(panel, status, first) {
   }
   const consentHint = small(ai, "");
   function updateConsent() {
+    if (fillButton) fillButton.hidden = existing.value !== "cards";
+    if (extend) extend.parentElement.hidden = incoming.value !== "cards";
     const changed =
       model.value !== active ||
       (model.value === "compatible" &&
@@ -2527,12 +2590,13 @@ function settingsPage(panel, status, first) {
     change();
   };
 
+  let fillButton;
   change();
-  const row = el(panel, "div", "", "margin-top:16px;display:flex;justify-content:flex-end;");
-  const save = button(
-    row,
-    first ? "开始使用" : "保存设置",
-    async () => {
+  const row = el(panel, "div", "", "margin-top:16px;display:flex;justify-content:flex-end;align-items:center;");
+  async function applySettings(refill) {
+    save.disabled = true;
+    if (fillButton) fillButton.disabled = true;
+    try {
       // An early click can still be waiting for the first runtime extraction
       // when the user changes provider or returns to local reading.
       const attempt = revision;
@@ -2543,10 +2607,15 @@ function settingsPage(panel, status, first) {
       const budget = view.settings.max_chars;
       const background = wantsAI();
       if (background && !reader) throw Error("提前生成 AI 卡片需要选择阅读模型。");
+      if (selectedParser === "off" && [existing, incoming].some((f) => f.value !== "demand"))
+        throw Error("请先选择 PDF 解析方式，再提前整理文献。");
       const manual_cards = reader && manual.checked;
       const changedTarget = !sameTarget(target, settings.target);
-      const confirm = incoming.value === "cards" && (settings.incoming !== "cards" || changedTarget);
-      const bulk = existing.value === "cards" && (settings.existing !== "cards" || changedTarget);
+      const confirm = incoming.value === "cards" &&
+        (settings.incoming !== "cards" || changedTarget || extend?.checked === true);
+      const bulk = existing.value === "cards" && (refill || settings.existing !== "cards" || changedTarget);
+      if (refill && (!bulk || confirm || incoming.value !== settings.incoming || changedTarget))
+        throw Error("请先保存更改的阅读设置，再补齐卡片。");
       const inputs = [];
       if (selectedParser === "mineru") inputs.push(["mineru", miner, "MinerU"]);
       if (reader)
@@ -2595,25 +2664,34 @@ function settingsPage(panel, status, first) {
       }
       const scope = "向 " + destination(target) + " 发送脱敏选段和临时编号，每份最多 " +
         chars(budget) + " 字符。费用取决于模型和实际用量，无法准确估算。不会自动上传整份 PDF。";
+      const roles = "仅有一份正文候选时，即使附件名只是 PDF，也按正文送读。包括本机识别出的补充材料。译本、副本和仍需辨认的附件跳过。";
+      function cancel() {
+        status.textContent = "已取消。本次修改未保存，未启动新的建卡任务。";
+        status.scrollIntoView({ block: "nearest" });
+      }
       if (bulk) {
         status.textContent = "正在核对本机附件与已有卡片…";
         const count = await census(true);
         files = count.localKeys;
         const estimate = first ? { skip: 0, calls: count.files }
           : JSON.parse(await command("estimate", { files }));
-        if (revision !== attempt) return;
+        if (revision !== attempt || !panel.isConnected) return;
         status.textContent = "";
+        if (refill && !estimate.calls) {
+          status.textContent = "当前本机附件没有需要补齐的卡片。";
+          return;
+        }
         if (!panel.ownerGlobal.confirm(
-          "为已有文献生成 AI 卡片？\n\n" +
+          (refill ? "补齐已有文献的 AI 卡片？\n\n" : "为已有文献生成 AI 卡片？\n\n") +
           "共 " + count.total + " 篇，" + count.readable + " 篇有本机 PDF，预计可跳过已有卡片 " +
           estimate.skip + " 篇。正文和补充材料分别计，预计最多调用 " + estimate.calls +
-          " 次。扫描件或附件不明确时可能无法建卡。\n\n" + scope
-        )) return;
+          " 次。只处理本次核对的附件版本。已成功的卡片保留，失败的会重试。\n\n" + roles + "\n\n" + scope
+        )) return cancel();
       }
       if (confirm && !panel.ownerGlobal.confirm(
-        "以后每次新收藏文献，都自动生成 AI 卡片？\n\n" + scope +
-        " 每份明确的正文或补充材料通常调用一次，持续生效，直到你更改设置。"
-      )) return;
+        "以后每次新收藏文献，都自动生成 AI 卡片？\n\n" + roles + "\n\n" + scope +
+        " 每份正文或补充材料通常调用一次，持续生效，直到你更改设置。"
+      )) return cancel();
       for (const { name, control, value } of values) {
         if (!value) continue;
         status.textContent = "正在保存密钥…";
@@ -2643,12 +2721,26 @@ function settingsPage(panel, status, first) {
         },
         confirm_auto: confirm,
         confirm_existing: bulk,
+        confirm_inferred: bulk || confirm,
         files,
         baseline,
       });
       if (panel.isConnected)
-        paintPreferences("reading", first ? "已启用。题录边整理边可查，进度见「本地目录」。" : message);
-    },
+        paintPreferences("reading", first ? "已启用。题录边整理边可查，进度见「本地目录」。"
+          : bulk ? message + " 请在「本地目录」查看建卡进度与待处理项。" : message);
+    } finally {
+      save.disabled = false;
+      if (fillButton) fillButton.disabled = false;
+    }
+  }
+  if (!first && settings.existing === "cards") {
+    fillButton = button(row, "补齐 AI 卡片", () => applySettings(true), "fill-cards");
+    fillButton.title = "重新核对已有文献，只补缺少或失败的卡片。确认前不会送读。";
+  }
+  const save = button(
+    row,
+    first ? "开始使用" : "保存设置",
+    () => applySettings(false),
     first ? "start" : "save",
     true,
   );
@@ -2747,6 +2839,7 @@ function agentPage(panel, status) {
         local: true,
         delegate: delegate.checked,
         delegation: delegate.checked ? "always" : "off",
+        forage: delegate.checked,
         online: online.checked,
         write: write.checked,
       };

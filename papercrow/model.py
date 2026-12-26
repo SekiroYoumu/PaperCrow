@@ -47,6 +47,8 @@ class ChatReader:
                         raise Problem("model_unauthorized")
                     if response.status_code == 429:
                         raise Problem("model_rate_limited")
+                    if response.status_code == 503:
+                        raise Problem("model_busy")
                     response.raise_for_status()
                     raw = bytearray()
                     async for chunk in response.aiter_bytes():

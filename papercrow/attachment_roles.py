@@ -104,7 +104,9 @@ def local(items, doi=""):
             matches.append(i)
         elif doi and len(ids) == 1:
             conflicts.append(i)
-    if matches and conflicts:
+    # A single unlabelled file can now be included in a confirmed bulk read.
+    # A conflicting cover DOI must never turn into a provisional main.
+    if conflicts and (matches or len([f for f in files if f.pdf and f.role in ("main", "candidate")]) == 1):
         for i in conflicts:
             files[i] = replace(files[i], role="candidate", why=CONFLICT)
     return files
@@ -189,6 +191,8 @@ async def identify(catalog, parent, scope, reader):
         raise Problem("select_again")
     try:
         async with asyncio.timeout(30):
+            if reader.before_call:
+                reader.before_call()
             raw, _ = await reader.model.complete(
                 [dict(role="system", content=PROMPT), dict(role="user", content=compact(excerpts))]
             )

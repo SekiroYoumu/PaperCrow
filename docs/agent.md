@@ -12,9 +12,10 @@
 
 - **出发前**　看 `reader_status`。遇到 `consent_required` 先取得本地查阅许可。阅读模型关闭时，本地查阅照常可用。
 - **找论文**　看 `coverage` 的题录数、可查全文数和建库进度。想换个角度，加 `mode="associate"`，找潜在对照可加 `challenge=true`。有卡用 `browse`，选附件用 `inspect`。
+- **探索**　只有问题时试试 `forage(question)`，也能跨论文找图。仅当 `reader_status.forage.allowed` 为真才会送读，两轮合计最多两次模型调用。按 `basis` 区分题录、卡片、原文和图注。按 `id` 回查，勿将选读建议当作结论。
 - **查事实**　`locate` 会优先在本机读这篇，返回 `indexing` 时稍后重试。再用 `read` 补前后文，追引用用 `trace`。把数字和它所属的对象、条件、单位一起带回。
-- **看图表**　知道页码就用 `figure(parent=条目键, page=页码)` 直接看原页。需要找图时用 `gallery`。交接时带上实际附件、页码或图号和版本。仅有图注时说清楚。
-- **委托阅读**　按篇核对 `reader_status` 的授权范围。单篇用 `ask`，多篇同问用 `ask_many`。保留批号和篇序，追问用 `open_note`。当 delegation 为 always 或 once 时，可在此研究任务内直接选个人库正文和 SI。once 用于下一次实际调用模型的单篇或一批。旧版 explicit 只允许用户明确选定的论文。
+- **看图表**　知道页码就用 `figure(parent=条目键, page=页码)` 直接看原页。需要找图时先用 `gallery(thumbnails=false)` 翻目录，选中后再用 `figure`。交接时带上实际附件、页码或图号和版本。仅有图注时说清楚。
+- **委托阅读**　按篇核对 `reader_status` 的授权范围。单篇用 `ask`，多篇同问用 `ask_many`。保留批号和篇序，追问用 `open_note`。当 delegation 为 always 或 once 时，可在此研究任务内直接选个人库正文和 SI。once 用于下一次实际调用模型的单篇、批次或已授权的觅食。旧版 explicit 只允许用户明确选定的论文。
 - **共同留记**　用户明确要求时，用 `remember` 保存问题、约定的结论及证据编号。下次从这条记录继续。
 - **取新论文**　由你在库外选文，再按 DOI 用 `acquire`（如已启用）。默认暂存。只有研究者明确要求并指定去处，才归档并核实结果。
 

@@ -1,9 +1,9 @@
-"""Zotero publishes the personal catalog. A single worker processes approved reading jobs."""
+"""Zotero publishes the catalog. Only one worker may process a given paper at a time."""
 
 import asyncio
 import json
 import re
-from contextlib import closing
+from contextlib import closing, nullcontext
 from copy import copy
 from dataclasses import replace
 from pathlib import Path
@@ -60,7 +60,7 @@ class Catalog(Zotero):
             and files[candidates[0]].why != attachment_roles.CONFLICT
         ):
             idx = candidates[0]
-            files[idx] = replace(files[idx], role="main", why="唯一候选，暂作正文，未确认前不自动外发")
+            files[idx] = replace(files[idx], role="main", why="唯一候选，暂作正文")
         return attachment_roles.apply(files, self.role_path(parent))
 
     def inventory(self, library):
@@ -80,6 +80,31 @@ class Catalog(Zotero):
 
 def outdated_excerpt(card):
     return card.get("model") == "local_excerpt" and card.get("excerpt_version", 1) < EXCERPT_VERSION
+
+
+def same_sources(current, original):
+    # The display title and collections are not part of a reading authorization.
+    return all(current.get(k) == original.get(k) for k in ("deleted", "doi", "cohort", "files"))
+
+
+def automatic_blocker(reader, items, item):
+    """Local classification alone is not approval to share a PDF's text."""
+    if (
+        any(i.why == attachment_roles.CONFLICT for i in items)
+        or attachment_roles.needs_choice(items)
+        or not any(i.role == "main" and i.pdf for i in items)
+    ):
+        return "roles"
+    if item.why.startswith("模型识别"):
+        return "roles"
+    if item.why.startswith(("唯一候选", "本机识别")) and not getattr(reader, "allow_inferred", False):
+        return "candidate"
+    scope = getattr(reader, "approved_files", None)
+    if scope is not None:
+        info = item.pdf.stat()
+        if scope.get(item.key) != [info.st_size, info.st_mtime_ns // 1_000_000]:
+            return "changed"
+    return None
 
 
 def abstract_block(doc, blocks):
@@ -158,11 +183,25 @@ class Shelf:
     def __init__(self, nest):
         self.nest = nest
         with closing(nest.connect()) as db, db:
+            legacy = not db.execute("SELECT 1 FROM sqlite_master WHERE name='card_sends'").fetchone()
             db.executescript("""
             CREATE TABLE IF NOT EXISTS jobs(parent PRIMARY KEY, revision, state, details);
             CREATE TABLE IF NOT EXISTS leaf_stamps(parent,key,stamp,PRIMARY KEY(parent,key));
             CREATE TABLE IF NOT EXISTS leaves(parent,key,version,role,payload,PRIMARY KEY(parent,key));
+            BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS card_sends(parent,key,version,PRIMARY KEY(parent,key));
             """)
+            if legacy:
+                # Pre-checkpoint releases cannot tell us which attachment was sent.
+                # Preserve that uncertainty even when a subsequent edit adds an SI.
+                db.execute("""INSERT INTO card_sends SELECT parent,'*','' FROM jobs
+                              WHERE state='running' AND json_extract(details,'$.policy')='cards'""")
+                unknown = dict(errors=dict(main="reader_failed"), failures=dict(main="card_unconfirmed"))
+                db.execute(
+                    """UPDATE jobs SET state='retry',details=? WHERE parent IN
+                    (SELECT parent FROM card_sends WHERE key='*')""",
+                    (compact(unknown),),
+                )
             db.execute("UPDATE jobs SET state='pending' WHERE state='running'")
             # Revisit only unresolved older records. A software update must not initiate
             # paid reads, nor enqueue the entire shelf of a user with automatic reading.
@@ -229,7 +268,7 @@ class Shelf:
         expected=None,
     ):
         nest = self.nest
-        with closing(nest.connect()) as db, db:
+        with nest.write_lock, closing(nest.connect()) as db, db:
             row = db.execute(
                 """UPDATE jobs SET state='running' WHERE parent=? AND state='pending'
                 AND (? IS NULL OR (revision=? AND details=?)) RETURNING revision,details""",
@@ -258,16 +297,66 @@ class Shelf:
                     reader = None
             info = self.process(parent, reader, confirmed, upload, retry_si)
         except Problem as exc:
-            info = dict(state="retry", error=str(exc))
+            if str(exc) == "background_paused":
+                # Keep the original scope. Completed attachments are already durable.
+                info = dict(json.loads(row[1]), state="pending")
+            else:
+                info = dict(state="retry", error=str(exc))
         except Exception:
             info = dict(state="retry", error="processing_failed")
         info["roles_checked"] = 2
-        with closing(nest.connect()) as db, db:
+        with nest.write_lock, closing(nest.connect()) as db, db:
             db.execute(
-                "UPDATE jobs SET state=?,details=? WHERE parent=? AND revision=? AND state='running'",
-                (info["state"], compact(info), parent, row[0]),
+                """UPDATE jobs SET state=?,details=? WHERE parent=? AND revision=?
+                AND state='running' AND details=?""",
+                (info["state"], row[1] if info["state"] == "pending" else compact(info), parent, *row),
             )
         return info
+
+    def build_leaf(self, parent, data, doc, reader, manual):
+        """A crash after dispatch must not silently purchase the same reading twice."""
+        nest, item = self.nest, doc.item
+        request = copy(reader)
+        window = getattr(reader, "card_window", None)
+
+        def before_send():
+            if not same_sources(nest.source.record(parent), data) or fingerprint(item) != item.stamp:
+                raise Problem("evidence_changed")
+            with nest.write_lock, closing(nest.connect()) as db, db:
+                if reader.before_call:
+                    reader.before_call()
+                if getattr(reader, "current_files", None):
+                    if reader.current_files().get(item.key) != reader.approved_files.get(item.key):
+                        raise Problem("delegation_changed")
+                if (
+                    not manual
+                    and db.execute(
+                        """SELECT 1 FROM card_sends WHERE parent=?
+                        AND (key='*' OR (key=? AND version=?))""",
+                        (parent, item.key, doc.version),
+                    ).fetchone()
+                ):
+                    raise Problem("card_unconfirmed")
+                db.execute(
+                    "INSERT OR REPLACE INTO card_sends VALUES(?,?,?)", (parent, item.key, doc.version)
+                )
+
+        request.before_call = before_send
+        with window.slot(reader.before_call) if window else nullcontext():
+            leaf = asyncio.run(cards.build([doc], [], request))
+        if fingerprint(item) != item.stamp:
+            raise Problem("evidence_changed")
+        stamp = next(f.get("stamp") for f in data["files"] if f["key"] == item.key)
+        with nest.write_lock, closing(nest.connect()) as db, db:
+            db.execute(
+                "INSERT OR REPLACE INTO leaves VALUES(?,?,?,?,?)",
+                (parent, item.key, doc.version, item.role, compact(leaf)),
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO leaf_stamps VALUES(?,?,?)", (parent, item.key, compact(stamp))
+            )
+            db.execute("DELETE FROM card_sends WHERE parent=? AND key=?", (parent, item.key))
+        return leaf
 
     def process(self, parent, reader, confirmed=None, upload=None, retry_si=None):
         nest = self.nest
@@ -309,7 +398,7 @@ class Shelf:
             else:
                 update_one(nest, parent, dict(data, files=items, membership=data["files"]))
                 return dict(state="ready", legacy=True)
-        stats, parts, errors, failures = {}, {}, {}, {}
+        stats, parts, errors, failures, skipped = {}, {}, {}, {}, {}
         leaves = []
         for i in sorted(items, key=lambda item: item.role != "main"):
             if not i.pdf:
@@ -320,7 +409,8 @@ class Shelf:
             try:
                 cloud_sha = (upload or {}).get(i.key)
                 if cloud_sha and (
-                    i.role not in ("main", "supplement") or nest.source.record(parent) != data
+                    i.role not in ("main", "supplement")
+                    or not same_sources(nest.source.record(parent), data)
                 ):
                     raise Problem("evidence_changed")
                 stats[i.key] = nest.ingest(LIB, parent, i, cloud_sha=cloud_sha)
@@ -342,33 +432,33 @@ class Shelf:
                 )
                 if retry_si and i.role == "main" and (not leaf or leaf["model"] == "local_excerpt"):
                     raise Problem("evidence_changed")
-                auto = (
-                    confirmed is None
-                    and reader
-                    and not i.why.startswith(("唯一候选", "本机识别", "模型识别"))
-                    and not any(a.role == "candidate" for a in items)
-                    and sum(a.role == "main" for a in items) == 1
-                )
-                if auto:
-                    scope = getattr(reader, "approved_files", None)
-                    if scope is not None:
-                        info = i.pdf.stat()
-                        auto = scope.get(i.key) == [info.st_size, info.st_mtime_ns // 1_000_000]
-                    if auto and (nest.source.record(parent) != data or fingerprint(i) != doc.item.stamp):
+                auto = False
+                if confirmed is None and reader and (not leaf or leaf["model"] == "local_excerpt"):
+                    blocker = automatic_blocker(reader, items, i)
+                    if blocker:
+                        skipped[i.key] = blocker
+                    elif (
+                        not same_sources(nest.source.record(parent), data)
+                        or fingerprint(i) != doc.item.stamp
+                    ):
                         raise Problem("evidence_changed")
+                    else:
+                        auto = True
                 if manual and (
                     confirmed[i.key] != (i.role, doc.item.stamp)
                     or fingerprint(i) != doc.item.stamp
-                    or nest.source.record(parent) != data
+                    or not same_sources(nest.source.record(parent), data)
                 ):
                     raise Problem("evidence_changed")
                 if manual and not (reader and reader.model):
                     errors[i.key] = "reader_failed"
                     return dict(state="retry", errors=errors)
-                elif manual or (auto and (not leaf or leaf["model"] == "local_excerpt")):
+                elif manual or auto:
                     try:
-                        leaf = asyncio.run(cards.build([doc], [], reader))
+                        leaf = self.build_leaf(parent, data, doc, reader, manual)
                     except (Problem, TimeoutError, ValueError) as exc:
+                        if str(exc) == "background_paused":
+                            raise
                         errors[i.key] = "reader_failed"
                         # Keep only a fixed error code, never a response or excerpt.
                         failures[i.key] = str(exc) if isinstance(exc, Problem) else type(exc).__name__
@@ -383,11 +473,20 @@ class Shelf:
                 leaves.append((parent, i.key, doc.version, i.role, compact(leaf)))
                 parts[i.key] = leaf
             except Problem as exc:
+                if str(exc) == "background_paused":
+                    raise
                 errors[i.key] = str(exc)
                 if confirmed and i.key in confirmed:
                     return dict(state="retry", errors=errors)
                 if upload and i.key in upload:
                     return dict(state="retry", errors=errors, error="mineru_failed")
+        # Catalog edits often happen while the reader is waiting for a response.
+        # Refresh display metadata without discarding a verified leaf. A changed
+        # DOI, cohort or attachment set still needs a new membership check.
+        current = nest.source.record(parent)
+        if not same_sources(current, data):
+            raise Problem("source_changed_during_sync")
+        data = current
         mains = [i.key for i in items if i.role == "main" and i.pdf]
         if len(mains) == 1 and mains[0] in parts:
             main = parts[mains[0]]
@@ -414,7 +513,7 @@ class Shelf:
             if nest.source.record(parent) != data:
                 raise Problem("source_changed_during_sync")
             sig = nest.signature(LIB, parent, parts)
-            with closing(nest.connect()) as db, db:
+            with nest.write_lock, closing(nest.connect()) as db, db:
                 db.executemany("INSERT OR REPLACE INTO leaves VALUES(?,?,?,?,?)", leaves)
                 stamps = {f["key"]: f.get("stamp") for f in data["files"]}
                 db.executemany(
@@ -438,4 +537,9 @@ class Shelf:
                 card_valid=len(mains) == 1 and mains[0] in parts,
             ),
         )
-        return dict(state="retry" if errors else "ready", files=stats, errors=errors, failures=failures)
+        result = dict(
+            state="retry" if errors else "ready", files=stats, errors=errors, failures=failures
+        )
+        if skipped:
+            result["skipped"] = skipped
+        return result

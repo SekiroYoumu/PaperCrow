@@ -14,10 +14,22 @@ from tempfile import TemporaryDirectory
 
 import httpx
 
+from . import figure_index
 from .evidence import Document
 from .intent import norm
 from .nest import Nest
 from .source import Problem, Zotero, check_item
+
+KEYWORDS = re.compile(r"^\s*(?:key\s*words?|关键词)\s*[:：|]\s*(.{4,240})", re.I | re.M)
+# Older writers use positional INSERTs into metadata. Keep that schema rollback-safe.
+PUBLICATIONS = "CREATE TABLE IF NOT EXISTS publications(parent PRIMARY KEY,journal)"
+
+
+def save_publication(db, key, p):
+    if p.get("journal"):
+        db.execute("INSERT OR REPLACE INTO publications VALUES(?,?)", (key, p["journal"]))
+    else:
+        db.execute("DELETE FROM publications WHERE parent=?", (key,))
 
 
 def metadata_row(key, p, keywords=""):
@@ -34,20 +46,24 @@ def enrich(nest, library, db, parents, *, only=None):
     db.execute(
         "CREATE TABLE IF NOT EXISTS metadata(parent PRIMARY KEY,doi,authors,tags,imported,keywords)"
     )
+    db.execute(PUBLICATIONS)
     if only is None:
         db.execute("DELETE FROM metadata")
+        db.execute("DELETE FROM publications")
     else:
         db.execute("DELETE FROM metadata WHERE parent=?", (only,))
+        db.execute("DELETE FROM publications WHERE parent=?", (only,))
     authored = {}
     for key, raw in db.execute(
         "SELECT parent,raw FROM blocks WHERE eid IS NOT NULL AND (raw LIKE '%keywords%' OR raw LIKE '%关键词%')"
         + (" AND parent=?" if only else ""),
         (only,) if only else (),
     ):
-        match = re.search(r"(?im)^\s*(?:key\s*words?|关键词)\s*[:：|]\s*(.{4,240})", raw)
+        match = KEYWORDS.search(raw)
         if match and key not in authored:
             authored[key] = match[1].strip()
     for key, p in parents.items():
+        save_publication(db, key, p)
         db.execute(
             "INSERT INTO metadata VALUES(?,?,?,?,?,?)",
             metadata_row(key, p, authored.get(key, "")),
@@ -67,7 +83,8 @@ def path_for(nest, library):
     return nest.root / ("shelf-" + library.replace("/", "-") + ".sqlite")
 
 
-def index_parent(nest, library, db, key, p, cards, stats):
+def prepare_parent(nest, library, key, p):
+    """Read, verify and tokenize one paper without holding a writer lock."""
     expected = {item.key for item in p["files"]}
     try:
         items = {i.key: i for i in nest.originals(library, key) if i.key in expected}
@@ -76,6 +93,7 @@ def index_parent(nest, library, db, key, p, cards, stats):
             raise
         items = {}
     states = {}
+    rows = []
     for k in sorted(expected):
         try:
             if k not in items:
@@ -89,27 +107,35 @@ def index_parent(nest, library, db, key, p, cards, stats):
             states[k] = str(exc)
             continue
         states[k] = "ready"
-        db.executemany(
-            "INSERT INTO blocks VALUES(?,?,?,?,?,?)",
-            ((tokens(b.text), key, b.eid, item.role, b.name or b.heading, b.text) for b in doc.blocks),
+        rows.extend(
+            (tokens(b.text), key, b.eid, item.role, b.name or b.heading, b.text) for b in doc.blocks
         )
-    stats.update(states.values())
     title = p["title"]
+    rows.append((tokens(title), key, None, "title", "", title))
+    return states, rows
+
+
+def publish_parent(db, key, p, has_card, states, rows):
+    db.executemany("INSERT INTO blocks VALUES(?,?,?,?,?,?)", rows)
+    figures = figure_index.directory((key, eid, role, raw) for _, _, eid, role, _, raw in rows)
+    figure_index.store(db, [key], figures)
     db.execute(
         "INSERT INTO papers VALUES(?,?,?,?,?,?)",
         (
             key,
-            title,
+            p["title"],
             json.dumps(sorted(p["collections"])),
             p["date"],
-            key in cards,
+            has_card,
             json.dumps(states),
         ),
     )
-    db.execute(
-        "INSERT INTO blocks VALUES(?,?,?,?,?,?)",
-        (tokens(title), key, None, "title", "", title),
-    )
+
+
+def index_parent(nest, library, db, key, p, cards, stats):
+    states, rows = prepare_parent(nest, library, key, p)
+    stats.update(states.values())
+    publish_parent(db, key, p, key in cards, states, rows)
 
 
 def prepare(db, nest):
@@ -123,6 +149,8 @@ def prepare(db, nest):
         CREATE INDEX IF NOT EXISTS by_doi ON metadata(doi);
         CREATE TABLE IF NOT EXISTS shelf_info(parent PRIMARY KEY,abstract,folders,attachments,kind);
     """)
+    db.execute(PUBLICATIONS)
+    figure_index.prepare(db)
     db.execute("DELETE FROM snapshot")
     db.execute(
         "INSERT INTO snapshot VALUES(?,?)",
@@ -156,7 +184,7 @@ def card_kind(model):
 
 def sync_metadata(nest, records, library="users/0"):
     """Publish one bounded batch without consulting attachment contents or roles."""
-    with closing(sqlite3.connect(path_for(nest, library), timeout=15)) as db, db:
+    with nest.write_lock, closing(sqlite3.connect(path_for(nest, library), timeout=15)) as db, db:
         prepare(db, nest)
         with closing(nest.connect()) as saved:
             for key, p in records.items():
@@ -168,7 +196,8 @@ def sync_metadata(nest, records, library="users/0"):
                     (key,),
                 ).fetchone()
                 if p.get("deleted"):
-                    for table in ("papers", "metadata", "shelf_info", "blocks"):
+                    figure_index.invalidate(db, key)
+                    for table in ("papers", "metadata", "publications", "shelf_info", "blocks"):
                         db.execute(f"DELETE FROM {table} WHERE parent=?", (key,))
                     continue
                 files = attachment_info(p["files"])
@@ -178,6 +207,8 @@ def sync_metadata(nest, records, library="users/0"):
                 previous = json.loads(old[2]) if old and old[2] else {k: files.get(k) for k in prior}
                 changed = {k for k in previous if previous[k] != files.get(k) or k not in files}
                 changed.update(k for k, f in files.items() if prior.get(k) == "ready" and not f["local"])
+                if changed:
+                    figure_index.invalidate(db, key)
                 for k in changed:
                     db.execute(
                         "DELETE FROM blocks WHERE parent=? AND eid GLOB ?", (key, f"*.{key}.{k}.*")
@@ -221,33 +252,47 @@ def sync_metadata(nest, records, library="users/0"):
                     "INSERT OR REPLACE INTO metadata VALUES(?,?,?,?,?,?)",
                     metadata_row(key, p, old[4] if old and old[4] and not changed else ""),
                 )
+                save_publication(db, key, p)
                 save_info(db, key, p, files, kind)
 
 
 def update_one(nest, key, record, library="users/0"):
     """Refresh text only after an explicit or policy-authorized reading."""
     check_item(library, key, None)
-    with closing(sqlite3.connect(path_for(nest, library), timeout=15)) as db, db:
+    if record:
+        states, rows = prepare_parent(nest, library, key, record)
+        # Reuse the verified rows instead of scanning the FTS table for keywords
+        # while every other publisher waits to write.
+        keywords = ""
+        for _, _, eid, _, _, raw in rows:
+            if eid and (match := KEYWORDS.search(raw)):
+                keywords = match[1].strip()
+                break
+        metadata = metadata_row(key, record, keywords)
+    with nest.write_lock, closing(sqlite3.connect(path_for(nest, library), timeout=15)) as db, db:
         prepare(db, nest)
+        figure_index.invalidate(db, key)
         db.execute("DELETE FROM papers WHERE parent=?", (key,))
         db.execute("DELETE FROM blocks WHERE parent=?", (key,))
         db.execute("DELETE FROM shelf_info WHERE parent=?", (key,))
+        db.execute("DELETE FROM metadata WHERE parent=?", (key,))
+        save_publication(db, key, record or {})
         if record:
             card = nest.one(
                 "SELECT json_extract(payload,'$.model') FROM cards WHERE parent=? AND library=?",
                 (key, library),
             )
             kind = card_kind(card[0] if card and record.get("card_valid", True) else "")
-            index_parent(nest, library, db, key, record, {key} if kind else set(), Counter())
+            publish_parent(db, key, record, bool(kind), states, rows)
+            db.execute("INSERT INTO metadata VALUES(?,?,?,?,?,?)", metadata)
             if "membership" in record:
                 save_info(db, key, record, attachment_info(record["membership"]), kind)
                 # Zotero can edit or remove an attachment during indexing.
-                current = nest.source.record(key)
-                if current.get("files") != record["membership"] or any(
-                    current.get(field) != record.get(field) for field in current if field != "files"
-                ):
+                expected = dict(record)
+                expected["files"] = expected.pop("membership")
+                expected.pop("card_valid", None)
+                if nest.source.record(key) != expected:
                     raise Problem("source_changed_during_sync")
-        enrich(nest, library, db, {key: record} if record else {}, only=key)
 
 
 def build(nest, library="users/0"):
@@ -271,6 +316,7 @@ def build(nest, library="users/0"):
                 "INSERT INTO snapshot VALUES(?,?)",
                 (datetime.now(timezone.utc).isoformat(), bool(nest.plugin)),
             )
+            figure_index.prepare(db)
             for key, p in sorted(parents.items()):
                 index_parent(nest, library, db, key, p, cards, stats)
             enrich(nest, library, db, parents)
@@ -278,7 +324,8 @@ def build(nest, library="users/0"):
                 raise Problem("empty_refresh")
             if not parents:
                 raise Problem("no_papers")
-        os.replace(pending, dest)
+        with nest.write_lock:
+            os.replace(pending, dest)
     return dict(parents=len(parents), files=dict(stats))
 
 

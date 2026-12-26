@@ -9,12 +9,21 @@ from zipfile import BadZipFile, ZipFile
 
 import httpx
 
+from . import mineru_queue
 from .credentials import mineru_key, stored
 from .source import Problem
 
 
 def cloud(pdf, work, timeout, *, managed=False):
-    key = stored("mineru") if managed else mineru_key()
+    def current_key():
+        return stored("mineru") if managed else mineru_key()
+
+    def check():
+        mineru_queue.confirm()
+        if current_key() != key:
+            raise Problem("select_again")
+
+    key = current_key()
     if not key:
         raise Problem("mineru_key_missing")
     api = "https://mineru.net/api/v4"
@@ -22,43 +31,46 @@ def cloud(pdf, work, timeout, *, managed=False):
     deadline = time.monotonic() + timeout
     with httpx.Client(trust_env=False, timeout=30) as c:
 
-        def result(r):
-            r.raise_for_status()
-            obj = r.json()
-            if obj.get("code") != 0:
-                raise Problem("cloud_rejected")
-            return obj["data"]
-
-        data = result(
-            c.post(
+        data = mineru_queue.request(
+            lambda seconds: c.post(
                 api + "/file-urls/batch",
                 headers=headers,
                 json={"files": [{"name": "input.pdf"}], "model_version": "pipeline"},
-            )
+                timeout=seconds,
+            ),
+            deadline,
+            check=check,
         )
         url = data["file_urls"][0]
         if urlsplit(url).scheme != "https":
             raise Problem("unsafe_upload")
         with pdf.open("rb") as f:
-            c.put(url, content=f, headers={"Content-Length": str(pdf.stat().st_size)}).raise_for_status()
-        while time.monotonic() < deadline:
-            info = result(c.get(api + "/extract-results/batch/" + data["batch_id"], headers=headers))[
-                "extract_result"
-            ][0]
+            check()
+            c.put(
+                url,
+                content=f,
+                headers={"Content-Length": str(pdf.stat().st_size)},
+                timeout=mineru_queue.timeout(deadline),
+            ).raise_for_status()
+        poll = api + "/extract-results/batch/" + data["batch_id"]
+        while True:
+            result = mineru_queue.request(
+                lambda seconds: c.get(poll, headers=headers, timeout=seconds), deadline
+            )
+            info = result["extract_result"][0]
             if info["state"] == "failed":
                 raise Problem("cloud_parse_failed")
             if info["state"] == "done":
                 break
-            time.sleep(2)
-        else:
-            raise Problem("parser_timeout")
+            mineru_queue.wait(2, deadline)
         url = info["full_zip_url"]
         if urlsplit(url).scheme != "https":
             raise Problem("unsafe_download")
         archive = work / "output.zip"
-        with c.stream("GET", url) as r, archive.open("wb") as f:
+        with c.stream("GET", url, timeout=mineru_queue.timeout(deadline)) as r, archive.open("wb") as f:
             r.raise_for_status()
             for chunk in r.iter_bytes():
+                mineru_queue.timeout(deadline)
                 f.write(chunk)
                 if f.tell() > 100_000_000:
                     raise Problem("archive_too_large")
@@ -74,6 +86,9 @@ def parse(pdf, work, identity, settings):
     timeout = settings.get("timeout", 300)
     try:
         if backend == "embedded":
+            workers = settings.get("pdf_workers")
+            if workers is not None:
+                return workers.parse(pdf)
             from . import pdf as native
 
             with native.document(pdf) as book:

@@ -252,6 +252,7 @@ class Reading:
             max_chars=self.max_chars,
             max_calls=2,
             purpose="仅委托阅读。发送问题、脱敏选段、临时编号。不发 PDF、图片、批注、聊天或本机路径。按账户计费。",
+            forage={"allowed": False},
             fallback="locate / read / gallery / browse",
         ) | (self.delegation or {})
 

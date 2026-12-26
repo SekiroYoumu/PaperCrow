@@ -88,7 +88,8 @@ def test_visual_stdio():
                 return json.loads(res.content[0].text), images
 
             result, imgs = await read("gallery", limit=2)
-            assert len(imgs) == 2 and result["next"] == 2
+            assert len(imgs) == 1 and result["next"] == 2
+            assert [row["image_index"] for row in result["items"]] == [0, 0]
             main, a = await read(attachment="MAIN0002", at="Fig 1")
             si, b = await read(attachment="SUPP0002", at="Fig 1")
             assert a != b and "SUPP0002" in si["caption"]

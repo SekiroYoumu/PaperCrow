@@ -11,6 +11,7 @@ from pathlib import Path
 
 import httpx
 
+from . import figure_index
 from .acquire import LIB, inspect_pdf
 from .index import build, enrich, index_parent, path_for
 from .nest import fingerprint
@@ -84,6 +85,8 @@ def adopt(nest, doi, part, parent, attachment):
     if not path_for(nest, PERSONAL).is_file():
         build(nest, PERSONAL)
     with closing(sqlite3.connect(path_for(nest, PERSONAL))) as db, db:
+        figure_index.prepare(db)
+        figure_index.invalidate(db, parent)
         db.execute("DELETE FROM blocks WHERE parent=?", (parent,))
         db.execute("DELETE FROM papers WHERE parent=?", (parent,))
         index_parent(nest, PERSONAL, db, parent, p, cards, Counter())

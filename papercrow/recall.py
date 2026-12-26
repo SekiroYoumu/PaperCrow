@@ -8,8 +8,10 @@ import unicodedata
 from collections import defaultdict
 from contextlib import closing
 from html import unescape
+from itertools import islice
 from urllib.parse import unquote
 
+from .desk import range_error
 from .index import card_kind, path_for
 from .intent import concepts, matches, norm, relevance, terms
 from .lexicon import ANGLES, CONCEPTS
@@ -61,15 +63,19 @@ def doi_key(text):
     return value if re.fullmatch(r"10\.\d{4,9}/\S+", value) else ""
 
 
+def plain_title(text):
+    return unescape(re.sub(r"(?i)</?(?:sub|sup|i|b|em|strong)>", "", text))
+
+
 def title_key(text):
-    return norm(unescape(re.sub(r"(?i)</?(?:sub|sup|i|b|em|strong)>", "", text)))
+    return norm(plain_title(text))
 
 
 def bibliography(db, nest, library, weights):
-    """One snapshot row per parent. Older snapshots may lack either metadata table."""
+    """One snapshot row per parent. Older snapshots may lack some metadata tables."""
     papers = {p["parent"]: dict(p) for p in db.execute("SELECT * FROM papers ORDER BY parent")}
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master")}
-    for table in ("metadata", "shelf_info"):
+    for table in ("metadata", "shelf_info", "publications"):
         if table in tables:
             for row in db.execute(f"SELECT * FROM {table}"):
                 if row["parent"] in papers:
@@ -125,7 +131,7 @@ def metadata_hits(papers, query, weights, hints):
             yield 0, key, None, "metadata_only", "", ""
 
 
-def lookup(db, weights, role_filter, query, hints, coverage):
+def lookup(db, weights, role_filter, query, hints, coverage, *, passage=False):
     # Quote every term. No user-supplied FTS expression, column selector or SQL.
     words = [
         w
@@ -177,7 +183,7 @@ def lookup(db, weights, role_filter, query, hints, coverage):
             continue
         if hints and hints.get(parent):
             value += min(4, len(hints[parent]) * 2)
-        yield value, parent, eid, role, place, cue
+        yield value, parent, eid, role, place, raw if passage else cue
 
 
 def excerpt(cue, weights, size=165):
@@ -207,7 +213,9 @@ def candidates(db, papers, words, role, query, hints, challenge, coverage):
     yield from sorted(ranked, key=lambda hit: (-hit[0], hit[1], not hit[2]))
 
 
-def search(db, papers, query, associate, weights, role, angles, hints, challenge, coverage):
+def search(
+    db, papers, query, associate, weights, role, angles, hints, challenge, coverage, *, preview=True
+):
     routes = [("原词与近义词", weights, "核对研究对象与实验条件")]
     if associate and angles:
         for angle, keys in angles.items():
@@ -248,6 +256,11 @@ def search(db, papers, query, associate, weights, role, angles, hints, challenge
                     ):
                         continue
                 seen.add(key)
+                remaining.append((name, words, limit, stream, sources))
+                if not preview:
+                    # Keep the exact ranking without formatting paragraph excerpts for a title list.
+                    yield dict(parent=key)
+                    break
                 item = dict(parent=key, title=excerpt(papers[key]["title"], words, 92), role=role)
                 if eid:
                     item.update(id=eid, at=place[:65], cue=excerpt(cue, words))
@@ -262,7 +275,6 @@ def search(db, papers, query, associate, weights, role, angles, hints, challenge
                 if sources.get(key):
                     item["hints"] = sources[key]
                 yield item
-                remaining.append((name, words, limit, stream, sources))
                 break
         streams = remaining
 
@@ -278,6 +290,11 @@ def scan_progress(nest, library):
         return None
 
 
+def year_of(p):
+    match = re.search(r"(?<!\d)\d{4}(?!\d)", str(p["published"]))
+    return match[0] if match else None
+
+
 def describe(p):
     files = json.loads(p["files"])
     pdf = "unknown" if files else "none"
@@ -289,9 +306,65 @@ def describe(p):
     info = dict(pdf=pdf, readable="ready" in files.values(), card=bool(kind), card_kind=kind)
     if p.get("doi"):
         info["doi"] = p["doi"]
-    if year := re.search(r"(?<!\d)\d{4}(?!\d)", str(p["published"])):
-        info["year"] = year[0]
+    if year := year_of(p):
+        info["year"] = year
     return info
+
+
+def bibliographic_row(p, detail):
+    title = " ".join(plain_title(p["title"]).split())
+    row = dict(parent=p["parent"], title=title)
+    if year := year_of(p):
+        row["year"] = year
+    if detail == "titles":
+        if len(title) > 48:
+            row["title"] = title[:47].rstrip() + "…"
+        return row
+    authors = json.loads(p.get("authors") or "[]")
+    if authors:
+        row["authors"] = authors[:3]
+        if len(authors) > 3:
+            row["author_count"] = len(authors)
+    for field in ("journal", "doi"):
+        if p.get(field):
+            row[field] = p[field]
+    return row
+
+
+def page(stamp, coverage, rows, limit, budget, offset, challenge):
+    """Budget the complete wire response, including the real continuation fields."""
+    count = min(limit, len(rows))
+    retry = None
+    while True:
+        out = dict(snapshot_unchecked=stamp, coverage=coverage, items=rows[:count], next=None)
+        if count < len(rows):
+            out["stop"] = "limit" if count == limit else "budget"
+            if challenge:
+                # The paired control cannot be continued with an offset.
+                out["retry_with"] = retry
+            else:
+                out["next"] = offset + count
+                out["retry_with"] = dict(offset=out["next"])
+        elif coverage.get("text_block_limit"):
+            out.update(
+                stop="text_block_limit",
+                hint="全文候选已达上限。请换用更具体的检索词，从 offset=0 重查。",
+            )
+        size = len(compact(out))
+        if size <= budget:
+            return out
+        if not challenge or retry is None:
+            retry = dict(budget=size) if size <= 12000 else dict(detail="titles", budget=1900)
+        if count <= 1:
+            return dict(status="error", error="needs_budget", parameter="budget", retry_with=retry)
+        count -= 1
+
+
+def invalid(parameter, reason, **retry):
+    result = dict(status="error", error="invalid_" + parameter, parameter=parameter, reason=reason)
+    if retry:
+        result["retry_with"] = retry
+    return result
 
 
 def recall(
@@ -307,44 +380,69 @@ def recall(
     role=None,
     angles=None,
     challenge=False,
+    detail="preview",
 ):
+    bounds = (
+        range_error("limit", limit, 1, 30)
+        or range_error("budget", budget, 300, 12000)
+        or range_error("offset", offset, 0)
+    )
+    if bounds:
+        return bounds
+    if detail not in ("preview", "titles", "citation"):
+        return invalid("detail", "请选择 preview、titles 或 citation。", detail="preview")
+    if mode not in ("recall", "associate", "discover"):
+        return invalid("mode", "请选择 recall、associate 或 discover。")
+    if len(query) > 600:
+        return invalid("query", "查询最长 600 字符。")
+    if mode == "discover":
+        if query.strip():
+            return invalid("mode", "带查询词请用 recall 或 associate。", mode="recall")
+        if keywords or role:
+            return invalid("mode", "discover 不接受 keywords 或 role。", keywords=None, role=None)
+    elif not query.strip():
+        return invalid("query", "请提供查询词，随机浏览可用 mode=discover。")
+    if role not in (
+        None,
+        "candidate",
+        "supplement",
+        "translation",
+        "duplicate",
+        "alternate",
+        "main",
+        "preprint",
+    ):
+        return invalid(
+            "role", "可选 main、supplement、candidate、translation、duplicate、alternate、preprint。"
+        )
+    if (angles or challenge) and mode != "associate":
+        return invalid("mode", "angles 和 challenge 仅用于 associate。", mode="associate")
     if challenge:
         limit = 2
         if offset or angles:
-            raise Problem("invalid_angles")
-    if ((angles or challenge) and mode != "associate") or (
-        angles
-        and (
-            len(angles) > 6
-            or any(
-                not name.strip() or len(name) > 60 or not words or len(words) > 8
-                for name, words in angles.items()
+            return invalid(
+                "challenge", "对照检索仅返回一组，不能指定 offset 或 angles。", offset=0, angles=None
             )
+    if angles and (
+        len(angles) > 6
+        or any(
+            not name.strip()
+            or len(name) > 60
+            or not words
+            or len(words) > 8
+            or any(not norm(word) or len(word) > 80 for word in words)
+            for name, words in angles.items()
         )
     ):
-        raise Problem("invalid_angles")
-    if (
-        mode not in ("recall", "associate", "discover")
-        or not 1 <= limit <= 30
-        or offset < 0
-        or not 300 <= budget <= 12000
-        or len(query) > 600
-        or (mode == "discover") == bool(query.strip())
-        or role
-        not in (
-            None,
-            "candidate",
-            "supplement",
-            "translation",
-            "duplicate",
-            "alternate",
-            "main",
-            "preprint",
+        return invalid(
+            "angles", "至多 6 个方向，方向名 1–60 字符，每个方向 1–8 个关键词，每词 1–80 字符。"
         )
-        or (mode == "discover" and (keywords or role))
-    ):
-        raise Problem("invalid_request")
-    weights = terms(query, CONCEPTS, keywords)
+    try:
+        weights = terms(query, CONCEPTS, keywords)
+    except Problem as exc:
+        if str(exc) != "invalid_keywords":
+            raise
+        return invalid("keywords", "至多 8 个关键词，每词 1–80 字符。")
     if doi := doi_key(query):
         # A DOI is a single identifier. Its component numbers alone are not matches.
         weights = {norm(doi): 10}
@@ -383,32 +481,35 @@ def recall(
         if scan:
             # Publication may lead the SQLite writer by a batch.
             coverage["scan"] = dict(scan, complete=scan["complete"] and len(papers) == scan["total"])
-        out = dict(snapshot_unchecked=stamp, coverage=coverage, items=[], next=None)
-        if mode == "discover":
+        if mode == "recall" and detail != "preview" and not role and query.strip() in papers:
+            # Follow an exact key returned by titles without replaying an earlier ranking.
+            rows = iter([dict(parent=query.strip())])
+        elif mode == "discover":
             rows = (
                 dict(parent=p["parent"], title=p["title"][:150]) for p in rotation(papers.values(), seed)
             )
         else:
-            # Reserve space before paging. An association route can hit the cap late.
-            coverage["text_block_limit"] = None
             rows = search(
-                db, papers, query, mode == "associate", weights, role, angles, hints, challenge, coverage
+                db,
+                papers,
+                query,
+                mode == "associate",
+                weights,
+                role,
+                angles,
+                hints,
+                challenge,
+                coverage,
+                preview=detail == "preview",
             )
-        for i, row in enumerate(rows):
-            if i < offset:
-                continue
-            row.update(describe(papers[row["parent"]]))
-            if (
-                len(out["items"]) >= limit
-                or len(compact(dict(out, items=[*out["items"], row], next=i + 1))) > budget
-            ):
-                out["next"] = i
-                if i == offset:
-                    raise Problem("needs_budget")
-                break
-            out["items"].append(row)
-        if challenge:
-            out["next"] = None
-        if not coverage.get("text_block_limit"):
-            coverage.pop("text_block_limit", None)
-        return out
+        # Search can hit the text candidate cap on any association route. Read one
+        # extra parent before sizing the response so we know whether a next page exists.
+        start = min(offset, len(papers))
+        batch = list(islice(rows, start, start + limit + (0 if challenge else 1)))
+        for i, row in enumerate(batch):
+            paper = papers[row["parent"]]
+            if detail == "preview":
+                row.update(describe(paper))
+            else:
+                batch[i] = bibliographic_row(paper, detail)
+        return page(stamp, coverage, batch, limit, budget, offset, challenge)
