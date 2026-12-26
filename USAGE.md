@@ -6,7 +6,7 @@
 
 ## 连接与授权
 
-找库里的论文，直接从 `recall` 开始，无需在 Zotero 中先选中它。研究者说“当前这篇”时，用 `current({})` 读取选中条目、附件就绪状态及本配对权限，`first_page({})` 打开首页。遇到 `card_pending` 等同一项任务完成后重取。
+有题名、DOI 或关键词，用 `recall`。只有研究问题，直接用 [`forage`](#还不知道该读哪篇)。两者都无需在 Zotero 中先选中论文。研究者说“当前这篇”时，用 `current({})` 读取选中条目、附件就绪状态及本配对权限，`first_page({})` 打开首页。遇到 `card_pending` 等同一项任务完成后重取。
 
 **右键递送**　`current({"delivered":true})` 获取这个 MCP 连接最近收到的文献，`first_page({"delivered":true})` 打开对应首页。普通 `current({})` 仍反映 Zotero 实时选择，同时提供 `connection` 短编号与 `delivery` 定位。递送为空时显式请求返回 `no_delivery`。支持资源的客户端可以监听 `notifications/resources/list_changed` 后调用 `resources/list` 和 `resources/read`，取回本次 `papercrow://delivery/…` 对应的条目。递送不会改变项目权限。
 
