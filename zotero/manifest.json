@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "PaperCrow · 纸鸦",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "在 Zotero 里翻回原文，与不同的 Agent 共用本机书架。Windows x64。",
   "icons": {"48":"crow-paper.svg","96":"crow-paper.svg"},
   "applications": {"zotero": {

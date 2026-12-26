@@ -2,6 +2,7 @@
 
 import base64
 import re
+from collections import OrderedDict
 from contextlib import ExitStack, closing
 from io import BytesIO
 from zipfile import ZipFile
@@ -9,8 +10,10 @@ from zipfile import ZipFile
 import pypdfium2.raw as raw_pdf
 from mcp.types import ImageContent, TextContent
 from PIL import Image
+from pypdfium2 import PdfiumError
 
 from . import display, pdf, wiley
+from .attachment_roles import CONFLICT
 from .desk import choose
 from .evidence import IMAGE, LABEL, Document, label
 from .intent import norm
@@ -207,22 +210,45 @@ def drawing(item, entry, edge, region=None):
     )
 
 
+# Share only the rendered pixels across connections. Resolve live membership and
+# hash the current file before every lookup, including after a PDF replacement.
+_pages = OrderedDict()
+
+
+def page_view(parent, item, page, edge, version=None):
+    if not item.pdf:
+        raise Problem("pdf_unavailable")
+    stamp = fingerprint(item)
+    if version is not None and stamp != version:
+        raise Problem("evidence_changed")
+    key = stamp, page, edge
+    with pdf.LOCK:
+        if key not in _pages:
+            with pdf_open(item) as book:
+                if page > len(book):
+                    raise Problem("invalid_page")
+                meta, image = raster(book[page - 1], None, edge)
+                if fingerprint(item) != stamp:
+                    raise Problem("evidence_changed")
+                _pages[key] = dict(meta, pages=len(book)), image
+            if len(_pages) > 4:
+                _pages.popitem(last=False)
+        _pages.move_to_end(key)
+        meta, image = _pages[key]
+    return dict(
+        parent=parent,
+        attachment=item.key,
+        role=item.role,
+        page=page,
+        at="",
+        view="page",
+        version=stamp,
+        **meta,
+    ), [image.model_copy()]
+
+
 def first_page(desk, parent, item):
-    with pdf_open(item) as book:
-        version = fingerprint(item)
-        meta, image = raster(book[0], None, 1600)
-        if fingerprint(item) != version:
-            raise Problem("evidence_changed")
-        return dict(
-            parent=parent,
-            attachment=item.key,
-            page=1,
-            pages=len(book),
-            at="",
-            view="page",
-            version=version,
-            **meta,
-        ), [image]
+    return page_view(parent, item, 1, 1600)
 
 
 def gallery(desk, library, parent, attachment=None, offset=0, limit=4):
@@ -299,7 +325,7 @@ def figure(
     desk,
     library,
     parent,
-    attachment,
+    attachment=None,
     at=None,
     page=None,
     version=None,
@@ -310,15 +336,60 @@ def figure(
 ):
     if not (at or page) or not 400 <= edge <= 2500 or (page is not None and page < 1):
         raise Problem("invalid_request")
-    item = choose(desk.originals(library, parent, [attachment]), attachment)
-    doc = source_doc(library, parent, item) if at else None
     tag = label(at or "")
     if at and not tag:
         raise Problem("invalid_label")
+    # Page requests need only Zotero membership. Do not consult a text cache
+    # or an external parser's index just to see an unparsed original.
+    get = desk.originals if tag else getattr(desk.source, "members", desk.originals)
+    if attachment is not None:
+        items = [choose(get(library, parent, [attachment]), attachment)]
+    else:
+        roles = ("supplement",) if " S" in tag else ("main", "duplicate", "candidate")
+        items = [i for i in get(library, parent, None) if i.role in roles and i.why != CONFLICT]
+        items.sort(key=lambda i: roles.index(i.role))
+
+    gaps = []
+    for item in items:
+        try:
+            if not tag and not region and not following and not item.docx:
+                meta, images = page_view(parent, item, page, edge, version)
+            else:
+                meta, images = _figure(
+                    library, parent, item, tag, page, version, region, edge, row, following
+                )
+        except (Problem, OSError, PdfiumError) as exc:
+            if isinstance(exc, Problem):
+                code = str(exc)
+            else:
+                code = "pdf_unavailable" if isinstance(exc, OSError) else "invalid_pdf"
+            # A bad page number, ambiguous label or invalid crop isn't a reason
+            # to silently use another edition. A pinned version must still match.
+            if attachment is not None or not (
+                code in ("pdf_unavailable", "invalid_pdf", "locked_or_empty")
+                or (version is not None and code == "evidence_changed")
+            ):
+                raise Problem(code) from None
+            gaps.append(dict(attachment=item.key, reason=code))
+            continue
+        meta.update(parent=parent, attachment=item.key, role=item.role)
+        if gaps:
+            meta["gaps"] = gaps
+        return meta, images
+    # Prefer the failure of the matching file over errors from other versions.
+    for failure in ("locked_or_empty", "invalid_pdf", "evidence_changed"):
+        if any(g["reason"] == failure for g in gaps):
+            raise Problem(failure)
+    raise Problem("pdf_unavailable")
+
+
+def _figure(library, parent, item, tag, page, version, region, edge, row, following):
+    attachment = item.key
+    doc = source_doc(library, parent, item) if tag else None
     if item.docx:
         if item.state != "ready":
             raise Problem(item.state)
-        if version and version != item.stamp:
+        if version is not None and version != item.stamp:
             raise Problem("evidence_changed")
         if page or following or row:
             raise Problem("docx_figure_label_required")
@@ -352,18 +423,18 @@ def figure(
             **info,
         ), [image]
     with ExitStack() as stack:
+        stamp = fingerprint(item) if item.pdf else None
+        if version is not None and stamp is not None and version != stamp:
+            raise Problem("evidence_changed")
         try:
             book = stack.enter_context(pdf_open(item))
-        except Problem:
-            if not doc or not tag or version:
+        except Problem as exc:
+            if not doc or not tag or version is not None or page:
                 raise
             b = doc.locate(tag)
             if caption(b.text) != tag:
                 raise Problem("location_not_found")
-            return dict(view="caption_only", id=b.eid, caption=b.text), []
-        stamp = fingerprint(item)
-        if version and version != stamp:
-            raise Problem("evidence_changed")
+            return dict(view="caption_only", id=b.eid, caption=b.text, reason=str(exc)), []
         if page and page > len(book):
             raise Problem("invalid_page")
         tags = {tag}

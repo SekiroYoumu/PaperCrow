@@ -4,16 +4,16 @@
 
 先记住我们刚才在想什么。缺一条事实，就带一条事实回来。
 
-装有 Zotero 插件时，先用 `current()` 认出当前条目、正文与 SI。问第一页就用 `first_page()`。卡片标为 `local_excerpt` 时只摘了原句。短笺属于当前配对，跨项目需在 Zotero 分享后用新批号回查。
+找一篇旧文，拿 DOI 或完整题名直接问 `recall`。研究者指着 Zotero 里选中的那篇时，用 `current()`，问第一页就用 `first_page()`。卡片标为 `local_excerpt` 时只摘了原句。短笺属于当前配对，跨项目需在 Zotero 分享后用新批号回查。
 
 用户提到“叼来的论文”或“递送”时，请先取 `current(delivered=true)`，要翻首页用 `first_page(delivered=true)`。返回 `no_delivery` 时请用户向本连接重新递送，勿用正在浏览的其他条目代替。递送本身不代表用户委托模型阅读。
 
 查转速，要同时核对温度和扭矩。出现 `omitted_rows` 表示摘行省略了其他行。用 `read(evidence_id=命中编号)` 取整表并看脚注，别漏了原始样。看氟分布，请摊开原图。
 
 - **出发前**　看 `reader_status`。遇到 `consent_required` 先取得本地查阅许可。阅读模型关闭时，本地查阅照常可用。
-- **找论文**　`recall` 查库。想换个角度，加 `mode="associate"`，找潜在对照可加 `challenge=true`。有卡用 `browse`，选附件用 `inspect`。
-- **查事实**　`locate` 取原句，`read` 补前后文。追引用用 `trace`。把数字和它所属的对象、条件、单位一起带回。
-- **看图表**　`gallery` 选图，`figure` 打开。同一张图的附件、位置和版本一起传。没有解析时可直接按 PDF 页码看。仅有图注时说清楚。
+- **找论文**　看 `coverage` 的题录数、可查全文数和建库进度。想换个角度，加 `mode="associate"`，找潜在对照可加 `challenge=true`。有卡用 `browse`，选附件用 `inspect`。
+- **查事实**　`locate` 会优先在本机读这篇，返回 `indexing` 时稍后重试。再用 `read` 补前后文，追引用用 `trace`。把数字和它所属的对象、条件、单位一起带回。
+- **看图表**　知道页码就用 `figure(parent=条目键, page=页码)` 直接看原页。需要找图时用 `gallery`。交接时带上实际附件、页码或图号和版本。仅有图注时说清楚。
 - **委托阅读**　按篇核对 `reader_status` 的授权范围。单篇用 `ask`，多篇同问用 `ask_many`。保留批号和篇序，追问用 `open_note`。当 delegation 为 always 或 once 时，可在此研究任务内直接选个人库正文和 SI。once 用于下一次实际调用模型的单篇或一批。旧版 explicit 只允许用户明确选定的论文。
 - **共同留记**　用户明确要求时，用 `remember` 保存问题、约定的结论及证据编号。下次从这条记录继续。
 - **取新论文**　由你在库外选文，再按 DOI 用 `acquire`（如已启用）。默认暂存。只有研究者明确要求并指定去处，才归档并核实结果。

@@ -517,7 +517,11 @@ def test_advanced_settings_validate_and_pin_manual_approval(tmp_path, monkeypatc
     h = rig(tmp_path)
     monkeypatch.setattr("papercrow.home.stored", lambda _: "fixture")
     h.shelf.run(P)
-    h.command(dict(action="settings", options=dict(parser="embedded", reader=True, auto=True)))
+    h.command(
+        dict(
+            action="settings", options=dict(parser="embedded", reader=True, auto=True), confirm_auto=True
+        )
+    )
     opts = dict(max_chars=60000, timeout=300, openurl="https://library.example/openurl")
     for bad in [
         dict(max_chars=1999),

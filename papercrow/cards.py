@@ -98,6 +98,8 @@ async def build(docs, gaps, reader):
     ]
     start = time.monotonic()
     async with asyncio.timeout(reader.timeout):
+        if reader.before_call:
+            reader.before_call()
         raw, usage = await reader.model.complete(msg)
     try:
         parsed = (Supplement if supplement else Overview).model_validate_json(raw)

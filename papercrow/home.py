@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -20,6 +21,7 @@ from .credentials import stored
 from .desk import Desk
 from .evidence import Document, unpack
 from .handoff import Handoffs
+from .index import path_for, sync_metadata
 from .model import ChatReader
 from .nest import Nest, fingerprint
 from .notes import Notes, cited_ids
@@ -40,6 +42,10 @@ def load(path, default=None):
 
 def context(root):
     return load(root / "context.json", {})
+
+
+def expired(root):
+    return time.time() - (root / "context.json").stat().st_mtime > 30
 
 
 def project(root, uid):
@@ -71,6 +77,11 @@ class Home:
         )
         self.settings.update(limits(self.settings))
         self.settings.setdefault("target", DEEPSEEK)
+        # The old checkbox only authorized future additions.
+        self.settings.setdefault("existing", "demand")
+        self.settings.setdefault("incoming", "cards" if self.settings["auto"] else "demand")
+        self.settings.setdefault("paused", False)
+        self.baseline = set(self.settings.get("baseline", ()))
         self.settings.setdefault("profiles", [])
         self.settings.setdefault("manual_cards", False)
         self.settings.setdefault("mineru_upload", False)
@@ -78,7 +89,9 @@ class Home:
         self.working = None
         self.grants = load(root / "grants.json", {})
         self.retired = load(root / "retired.json", {})
-        self.catalog = Catalog(root / "catalog", context(root).get("port", 23119))
+        initial = context(root)
+        self.session = initial.get("session")
+        self.catalog = Catalog(root / "catalog", initial.get("port", 23119))
         self.status = ""
         self.receipts = {}
         self.manual = {}
@@ -91,6 +104,7 @@ class Home:
         self.visits = {}
         self.handoffs = Handoffs()
         self.revision = {}
+        self.priority = {}
         self.stop = threading.Event()
         self.changed = threading.Event()
         self.setup()
@@ -108,6 +122,16 @@ class Home:
             MinerU(Path(info["data"]), {LIB: self.lib}),
         )
         self.shelf = Shelf(self.nest)
+        with closing(self.nest.connect()) as db, db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='catalog_state'").fetchone():
+                # No provenance exists for pre-upgrade implicit background jobs.
+                db.execute("DELETE FROM jobs WHERE state IN ('pending','running')")
+            db.execute("""CREATE TABLE IF NOT EXISTS catalog_state(
+                parent PRIMARY KEY, revision, membership, policy, cohort)""")
+            if path_for(self.nest, LIB).is_file():
+                self.revision = {
+                    k: int(r) for k, r in db.execute("SELECT parent, revision FROM catalog_state")
+                }
 
     def reader(self, allowed, ceiling=None, *, target=None, automatic=False):
         settings = self.settings
@@ -217,8 +241,30 @@ class Home:
             and not any(f["key"] == current["attachment"] for f in p["files"])
         ):
             return dict(status="item_unavailable")
-        items = self.nest.originals(LIB, parent)
         job = self.nest.one("SELECT state,details FROM jobs WHERE parent=?", (parent,))
+        if not job:
+            # Even the item that was selected when Zotero started is metadata-only.
+            return dict(
+                status="selected",
+                library=LIB,
+                parent=parent,
+                title=p["title"],
+                attachment=current.get("attachment", ""),
+                job="catalog",
+                files=[
+                    dict(
+                        key=f["key"],
+                        filename=f["filename"],
+                        available=bool(f.get("path")),
+                        role="candidate",
+                        why="尚未检查附件",
+                        state="not_synced",
+                        stamp="",
+                    )
+                    for f in p["files"]
+                ],
+            )
+        items = self.nest.originals(LIB, parent)
         details = json.loads(job[1]) if job else {}
         files = [
             dict(
@@ -241,7 +287,7 @@ class Home:
             files=files,
             role_conflict=any(i.why == attachment_roles.CONFLICT for i in items),
             attachment=current.get("attachment", ""),
-            job=job[0] if job else "pending",
+            job=job[0] if job else "catalog",
             trouble=details.get("errors", {}),
             reader_errors=details.get("failures", {}),
             failure=details.get("error"),
@@ -281,6 +327,8 @@ class Home:
             if not parent:
                 return compact(dict(status="select_one_personal_item"))
             key = choice.get("attachment")
+            if not key:
+                return see.deliver(see.figure, desk, library=LIB, parent=parent, page=1)
             # Read just the requested PDF, without loading text caches for siblings.
             items = self.nest.members(LIB, parent)
             candidates = [i for i in items if (i.key == key if key else i.role == "main")]
@@ -328,6 +376,51 @@ class Home:
 
         return server
 
+    async def prepare_text(self, key, attachments):
+        """Coalesce foreground requests. Wait only for this paper, never for the backfill."""
+        if not isinstance(key, str) or not KEY.fullmatch(key):
+            return
+        try:
+            paper = self.catalog.record(key)
+        except Problem:
+            return
+        files = {f["key"] for f in paper.get("files", []) if f.get("path")}
+        if attachments is not None:
+            if not isinstance(attachments, list) or not all(isinstance(k, str) for k in attachments):
+                return
+            files.intersection_update(attachments)
+        if not files or self.settings["parser"] == "off":
+            return
+        try:
+            stamp = str((self.catalog.folder / (key + ".json")).stat().st_mtime_ns)
+            # Explicit side-panel actions and pre-upgrade cards may have a different
+            # revision scheme. Reuse matching text after validating current bytes.
+            prior = self.nest.one("SELECT state,revision FROM jobs WHERE parent=?", (key,))
+            if prior and prior[0] == "ready" and prior[1] != stamp:
+                ready = {i.key for i in self.nest.fetch(LIB, key) if i.state == "ready"}
+                if files <= ready:
+                    return
+        except (Problem, OSError):
+            return
+        with self.queue_lock:
+            job = self.nest.one("SELECT state,revision,details FROM jobs WHERE parent=?", (key,))
+            if job and job[1] == stamp:
+                if job[0] == "ready":
+                    return
+                if job[0] == "retry":
+                    completed = json.loads(job[2]).get("files", {})
+                    if files <= completed.keys():
+                        return
+            if not job or job[0] not in ("pending", "running"):
+                self.shelf.enqueue(key, stamp, True, local_on_restart=True)
+            self.priority[key] = True
+        for _ in range(100):
+            job = self.nest.one("SELECT state FROM jobs WHERE parent=?", (key,))
+            if not job or job[0] not in ("pending", "running"):
+                return
+            await asyncio.sleep(0.1)
+        return dict(status="indexing", parent=key, retry=True, retry_after_seconds=2)
+
     async def dispatch(self, uid, packet):
         grant = self.grants.get(uid)
         if not grant:
@@ -362,21 +455,30 @@ class Home:
             )
         ):
             return dict(error="staging_not_authorized")
-        if name in ("browse", "ask", "ask_many"):
-            targets = args.get("parents", []) if name == "browse" else []
-            if name != "browse" and is_overview(args.get("question", "")) and args.get("use_card", True):
-                targets = [p.get("parent") for p in args.get("papers", [args])]
-            for key in (targets or [])[:10]:
+        if args.get("library", LIB) == LIB and (name == "locate" or name == "read" and args.get("at")):
+            files = [args["attachment"]] if args.get("attachment") else args.get("attachments")
+            pending = await self.prepare_text(args.get("parent"), files)
+            if pending:
+                return pending
+        if name == "browse":
+            targets = (args.get("parents") or [])[:10]
+            deadline = time.monotonic() + 10
+            for key in targets:
                 if not key or not KEY.fullmatch(key):
                     continue
-                for _ in range(100):
+                while True:
                     job = self.nest.one("SELECT state FROM jobs WHERE parent=?", (key,))
                     if job and job[0] in ("pending", "running"):
+                        if self.settings["paused"] or time.monotonic() > deadline:
+                            return dict(
+                                status="card_pending",
+                                parent=key,
+                                retry=True,
+                                paused=self.settings["paused"],
+                            )
                         await asyncio.sleep(0.1)
                     else:
                         break
-                else:
-                    return dict(status="card_pending", parent=key, retry=True)
         if uid not in self.grants:
             return dict(error="revoked")
         if not grant["online"] and (
@@ -403,6 +505,20 @@ class Home:
                     error="explicit_selection_required",
                     next_step="原授权仅限用户指定的论文。确认后传 user_selected=true，或在 Agent 连接 → 管理中授权按任务选文。",
                 )
+        if name in ("ask", "ask_many") and args.get("library", LIB) == LIB:
+            papers = args.get("papers", [args])
+            if len(papers) <= 10 and (
+                grant["delegate"]
+                or (is_overview(args.get("question", "")) and args.get("use_card", True))
+            ):
+                jobs = [
+                    self.prepare_text(p.get("parent"), p.get("attachments"))
+                    for p in papers
+                    if p.get("attachments")
+                ]
+                for pending in await asyncio.gather(*jobs):
+                    if pending:
+                        return pending
         if name == "acquire":
             # The Connector verifies live membership, including items outside the watched catalog.
             from .source import Zotero
@@ -481,6 +597,7 @@ class Home:
             "authorize_cards",
             "revoke",
             "settings",
+            "pause",
             "advanced",
         ):
             with self.grant_lock:
@@ -691,12 +808,28 @@ class Home:
             )
         if action in ("share", "forget"):
             return self.record_action(c)
+        if action == "pause":
+            updated = dict(self.settings, paused=c.get("paused") is True)
+            save_json(self.root / "settings.json", updated)
+            self.settings = updated
+            if not updated["paused"]:
+                with closing(self.nest.connect()) as db:
+                    for (key,) in db.execute("SELECT parent FROM catalog_state WHERE revision='0'"):
+                        self.revision.pop(key, None)
+            self.changed.set()
+            return "已暂停后台整理。" if updated["paused"] else "已继续后台整理。"
+        if action == "estimate":
+            return compact(self.card_estimate(c["files"]))
         if action == "settings":
             options = c["options"]
-            if (
-                options.get("auto")
-                and options.get("max_chars", DEFAULT_CHARS) != self.settings["max_chars"]
-            ):
+            existing = options.get("existing", "demand")
+            incoming = options.get("incoming", "cards" if options.get("auto") else "demand")
+            if any(v not in ("demand", "index", "cards") for v in (existing, incoming)):
+                raise Problem("invalid_policy")
+            automatic = "cards" in (existing, incoming)
+            if automatic and options["reader"] is not True:
+                raise Problem("key_required")
+            if automatic and options.get("max_chars", DEFAULT_CHARS) != self.settings["max_chars"]:
                 raise Problem("check_budget")
             if options["parser"] not in ("embedded", "off", "mineru"):
                 raise Problem("invalid_parser")
@@ -716,7 +849,18 @@ class Home:
                     profiles = [checked] + [p for p in profiles if p != checked][:19]
                 if not loopback(target["base_url"]) and not stored(service(target)):
                     raise Problem("key_required")
-                if options["auto"] and target != current and c.get("confirm_auto") is not True:
+                if (
+                    incoming == "cards"
+                    and (target != current or self.settings["incoming"] != "cards")
+                    and c.get("confirm_auto") is not True
+                ):
+                    raise Problem("confirm_auto")
+            approved = {}
+            if existing == "cards":
+                approved = self.settings.get("approved_files", {})
+                if c.get("confirm_existing") is True and isinstance(c.get("files"), dict):
+                    approved = c["files"]
+                elif target != current or self.settings["existing"] != "cards":
                     raise Problem("confirm_auto")
             updated = dict(
                 self.settings,
@@ -728,9 +872,25 @@ class Home:
                 parser=options["parser"],
                 mineru_upload=options["parser"] == "mineru" and options.get("mineru_upload") is True,
                 reader=options["reader"] is True,
-                auto=options["auto"] is True and options["reader"] is True,
+                auto=automatic,
+                existing=existing,
+                incoming=incoming,
+                approved_files=approved,
+                baseline=c.get("baseline", self.settings.get("baseline", [])),
             )
             save_json(self.root / "settings.json", updated)
+            if any(
+                updated.get(k) != self.settings.get(k)
+                for k in ("existing", "incoming", "approved_files", "parser", "baseline")
+            ):
+                self.baseline = set(updated["baseline"])
+                self.revision.clear()
+                with closing(self.nest.connect()) as db, db:
+                    db.execute("UPDATE catalog_state SET revision='0'")
+                    if updated["approved_files"] != self.settings.get("approved_files", {}):
+                        db.execute(
+                            "UPDATE catalog_state SET revision='0', policy='' WHERE cohort='existing'"
+                        )
             self.settings = updated
             self.nest.settings["parser"] = self.settings["parser"]
             self.nest.settings["independent"] = self.settings["parser"] == "mineru"
@@ -847,7 +1007,13 @@ class Home:
                 job = self.nest.one("SELECT state,revision FROM jobs WHERE parent=?", (parent,))
                 if job and job[0] in ("running", "pending"):
                     raise Problem("card_pending")
-                self.shelf.enqueue(parent, job[1] if job else c["revision"], True)
+                self.shelf.enqueue(
+                    parent,
+                    str((self.catalog.folder / (parent + ".json")).stat().st_mtime_ns),
+                    True,
+                    local_on_restart=True,
+                )
+                self.priority[parent] = True
             return "已重新排队"
         if action == "legacy":
             return self.legacy(Path(c["path"]))
@@ -878,6 +1044,8 @@ class Home:
             return p
         parent = p["parent"]
         try:
+            if p["job"] == "catalog":
+                raise Problem("card_missing")
             card = self.nest.card(LIB, parent)
             if outdated_excerpt(card) and self.shelf.refresh_excerpt(parent):
                 p["job"] = "pending"
@@ -994,16 +1162,30 @@ class Home:
                 p["drafts"].append(dict(draft, id=file.stem))
         return p
 
+    def card_estimate(self, files):
+        """Conservative call bound, one request per unhandled local attachment."""
+        skipped = set()
+        with closing(self.nest.connect()) as db:
+            rows = db.execute("""SELECT parent,key,stamp FROM leaves JOIN leaf_stamps USING(parent,key)
+                WHERE json_extract(payload,'$.model') NOT IN ('local_excerpt','off','')""")
+            for parent, key, stamp in rows:
+                if stamp and key in files.get(parent, {}) and files[parent][key] == json.loads(stamp):
+                    skipped.add((parent, key))
+        return dict(
+            skip=sum(all((p, k) in skipped for k in keys) for p, keys in files.items()),
+            calls=sum(len(keys) for keys in files.values()) - len(skipped),
+        )
+
     def queue_status(self):
         with self.queue_lock:
             active = self.working
             pending = set(self.manual) | set(self.identifications)
         with closing(self.nest.connect()) as db:
-            waiting = [
-                r[0]
-                for r in db.execute("""SELECT parent FROM jobs WHERE state='pending'
-                AND coalesce(json_extract(details,'$.local_recheck'),0)=0""")
-            ]
+            waiting, automatic = db.execute("""SELECT count(*),count(CASE WHEN
+                json_extract(details,'$.policy')='cards' THEN 1 END) FROM jobs WHERE state='pending'""").fetchone()
+            indexed = db.execute(
+                "SELECT count(*) FROM catalog_state WHERE cohort!='deleted'"
+            ).fetchone()[0]
         title = ""
         if active:
             try:
@@ -1014,73 +1196,236 @@ class Home:
             title=title,
             mode=active[1] if active else "",
             manual=len(pending),
-            automatic=len(set(waiting) - pending - {active[0] if active else None})
-            if self.settings["auto"]
-            else 0,
+            automatic=automatic,
+            waiting=waiting,
+            indexed=indexed,
+            scan=load(self.root / "scan.json", {}),
         )
 
+    def next_job(self, selected):
+        # Foreground actions also work while the background queue is paused.
+        with closing(self.nest.connect()) as db:
+            for key in [*self.priority, *self.manual, *self.uploads, *self.identifications]:
+                if db.execute(
+                    "SELECT 1 FROM jobs WHERE parent=? AND state='pending'", (key,)
+                ).fetchone():
+                    self.priority.pop(key, None)
+                    return key
+                self.priority.pop(key, None)
+            row = db.execute(
+                """SELECT parent FROM jobs WHERE state='pending'
+                AND (NOT ? OR json_extract(details,'$.policy') IS NULL)
+                ORDER BY parent=? DESC,rowid LIMIT 1""",
+                (self.settings["paused"], selected),
+            ).fetchone()
+            return row[0] if row else None
+
     def work(self):
-        while not self.stop.wait(0.35):
+        while not self.stop.wait(0.2):
             try:
                 current = context(self.root)
-                if (
-                    current.get("closed")
-                    or time.time() - (self.root / "context.json").stat().st_mtime > 30
-                ):
-                    return
+                if current.get("closed") or current.get("session") != self.session or expired(self.root):
+                    continue
                 with self.queue_lock:
-                    key = self.shelf.next(current.get("parent", ""))
+                    key = self.next_job(current.get("parent", ""))
+                    if not key:
+                        continue
                     manual = self.manual.pop(key, None)
                     ceiling = self.manual_limits.pop(key, None)
                     target = self.manual_targets.pop(key, DEEPSEEK)
                     retry_si = self.retry_si.pop(key, None)
                     upload = self.uploads.pop(key, None)
                     identify = self.identifications.pop(key, None)
-                    if key:
-                        self.working = (
-                            key,
-                            "manual"
-                            if manual or identify
-                            else "auto"
-                            if self.settings["auto"]
-                            else "local",
-                        )
-                if key:
-                    reader = self.reader(
-                        True, ceiling, target=target, automatic=not (manual or identify)
+                    job = self.nest.one("SELECT revision,details FROM jobs WHERE parent=?", (key,))
+                    details = json.loads(job[1])
+                    cohort = details.get("cohort")
+                    settings = self.settings
+                    auto = (
+                        details.get("policy") == "cards"
+                        and settings.get(cohort) == "cards"
+                        and not settings["paused"]
                     )
-                    if self.settings["parser"] != "mineru":
-                        upload = None
-                    self.shelf.run(
-                        key,
-                        reader if reader.model else None,
-                        confirmed=manual,
-                        retry_si=retry_si,
-                        upload=upload,
-                        identify=identify,
-                    )
-                    self.changed.set()
-            except (OSError, sqlite3.OperationalError):
+                    if details.get("policy"):
+                        # Do not let a superseded job consume the next revision's consent.
+                        record = self.catalog.record(key)
+                        if (
+                            self.cohort(key, record) != cohort
+                            or settings.get(cohort) != details["policy"]
+                        ):
+                            self.revision.pop(key, None)
+                            continue
+                        if not auto and details["policy"] == "cards" and settings["paused"]:
+                            self.defer_policy(key)
+                    self.working = (key, "manual" if manual or identify else "auto" if auto else "local")
+                reader = None
+                if manual or identify:
+                    reader = self.reader(True, ceiling, target=target)
+                elif auto:
+                    reader = self.reader(True, target=settings["target"])
+
+                    def guard():
+                        now = self.settings
+                        ctx = context(self.root)
+                        if (
+                            self.catalog.record(key) != record
+                            or self.cohort(key, record) != cohort
+                            or now["paused"]
+                            or not now["reader"]
+                            or now.get(cohort) != "cards"
+                            or now["target"] != settings["target"]
+                            or now["max_chars"] < reader.max_chars
+                            or now.get("approved_files") != settings.get("approved_files")
+                            or self.stop.is_set()
+                            or ctx.get("closed")
+                            or ctx.get("session") != self.session
+                            or expired(self.root)
+                        ):
+                            if now["paused"]:
+                                self.defer_policy(key)
+                            raise Problem("delegation_changed")
+
+                    reader.before_call = guard
+                    if cohort == "existing":
+                        reader.approved_files = settings.get("approved_files", {}).get(key, {})
+                if self.settings["parser"] != "mineru":
+                    upload = None
+                self.shelf.run(
+                    key,
+                    reader if reader and reader.model else None,
+                    confirmed=manual,
+                    retry_si=retry_si,
+                    upload=upload,
+                    identify=identify,
+                    expected=tuple(job),
+                )
+                self.changed.set()
+            except (OSError, sqlite3.OperationalError, Problem):
                 self.stop.wait(1)
             finally:
                 self.working = None
 
-    def watch(self):
+    def cohort(self, key, record):
+        if record.get("deleted"):
+            return "deleted"
+        if (
+            record.get("cohort") != "incoming"
+            or key in self.baseline
+            or any(f["key"] in self.baseline for f in record.get("files", []))
+        ):
+            return "existing"
+        return "incoming"
+
+    def defer_policy(self, key):
+        # Local work can finish during a pause. Reconcile the missing card on resume.
+        with closing(self.nest.connect()) as db, db:
+            db.execute("UPDATE catalog_state SET revision='0',policy='' WHERE parent=?", (key,))
+
+    def sync_catalog(self):
+        # The durable cursor is committed only after publishing the searchable batch.
+        changes, records = {}, {}
+        with os.scandir(self.catalog.folder) as entries:
+            for entry in entries:
+                key, ext = os.path.splitext(entry.name)
+                if ext != ".json" or not KEY.fullmatch(key):
+                    continue
+                try:
+                    stamp = entry.stat().st_mtime_ns
+                    if self.revision.get(key) == stamp:
+                        continue
+                    records[key] = self.catalog.record(key)
+                except (FileNotFoundError, Problem):
+                    continue
+                changes[key] = stamp
+                if len(changes) >= 96:
+                    break
+        if not changes:
+            return
+        sync_metadata(self.nest, records)
+        deferred = set()
+        with self.queue_lock, closing(self.nest.connect()) as db, db:
+            for key, record in records.items():
+                revision = str(changes[key])
+                cohort = self.cohort(key, record)
+                policy = self.settings.get(cohort, "demand")
+                files = record.get("files", [])
+                membership = compact(
+                    sorted((f["key"], f.get("stamp"), bool(f.get("path"))) for f in files)
+                )
+                prior = db.execute(
+                    "SELECT membership,policy,cohort FROM catalog_state WHERE parent=?", (key,)
+                ).fetchone()
+                db.execute(
+                    "INSERT OR REPLACE INTO catalog_state VALUES(?,?,?,?,?)",
+                    (key, revision, membership, policy, cohort),
+                )
+                job = db.execute("SELECT state,details FROM jobs WHERE parent=?", (key,)).fetchone()
+                if not files:
+                    db.execute("DELETE FROM jobs WHERE parent=?", (key,))
+                    continue
+                if prior and tuple(prior) == (membership, policy, cohort):
+                    db.execute(
+                        "UPDATE jobs SET revision=? WHERE parent=? AND state NOT IN ('pending','running')",
+                        (revision, key),
+                    )
+                    continue
+                if job and job[0] in ("pending", "running") and not json.loads(job[1]).get("policy"):
+                    if policy != "demand":
+                        db.execute(
+                            "UPDATE catalog_state SET revision='0',policy='' WHERE parent=?", (key,)
+                        )
+                        deferred.add(key)
+                    continue
+                if policy != "demand" and any(f.get("path") for f in files):
+                    db.execute(
+                        "INSERT OR REPLACE INTO jobs VALUES(?,?,'pending',?)",
+                        (key, revision, compact(dict(cohort=cohort, policy=policy))),
+                    )
+                elif job and (job[0] == "pending" or prior and prior[0] != membership):
+                    db.execute("DELETE FROM jobs WHERE parent=?", (key,))
+        self.revision.update(changes)
+        for key in deferred:
+            self.revision.pop(key, None)
+        self.changed.set()
+
+    def watch(self, session=None):
+        self.session = context(self.root).get("session") if session is None else session
+        try:
+            self._watch()
+        finally:
+            self.stop.set()
+
+    def _watch(self):
         threading.Thread(target=self.listen, daemon=True).start()
         threading.Thread(target=self.work, daemon=True).start()
         last = None
+        stale_since = None
+        last_touch = 0
+        view_path = self.root / "view.json"
         selection = None
         panel = {}
-        while True:
+        while not self.stop.is_set():
             current = context(self.root)
-            if current.get("closed") or time.time() - (self.root / "context.json").stat().st_mtime > 30:
-                self.stop.set()
+            if current.get("closed") or current.get("session") != self.session:
                 return
+            if expired(self.root):
+                # A resume can wake the worker before Zotero's first timer tick.
+                if stale_since is None:
+                    stale_since = time.monotonic()
+                if time.monotonic() - stale_since > 6:
+                    return
+                self.stop.wait(0.5)
+                continue
+            stale_since = None
             for file in sorted((self.root / "commands").glob("*.json")):
                 self.changed.set()
                 ok = False
                 try:
                     request = load(file)
+                    if (
+                        request.get("session") != self.session
+                        and context(self.root).get("session") != self.session
+                    ):
+                        return  # Leave a successor's queue untouched during handoff.
                     if (
                         not request.get("session")
                         or request["session"] != current.get("session")
@@ -1096,7 +1441,8 @@ class Home:
                         "local_consent_required": "请填写 Agent 和项目名称，勾选本地查阅范围。",
                         "invalid_limits": "字符上限应为 2,000–60,000，等待时间应为 15–300 秒。",
                         "check_budget": "阅读上限或授权已变化，请重新核对后再操作。",
-                        "confirm_auto": "更改自动预读模型或调高上限需要重新确认。",
+                        "confirm_auto": "请核对建卡范围、模型和选段上限后重新确认。",
+                        "invalid_policy": "请选择已有文献与以后新增文献的阅读方式。",
                         "check_target": "阅读模型已改变，请重新核对后再操作。",
                         "model_config_invalid": "请核对兼容接口地址和模型名称。",
                         "existing_registration": "客户端已有同名连接，未覆盖。请检查客户端的 MCP 设置。",
@@ -1117,18 +1463,21 @@ class Home:
                 if len(self.receipts) > 16:
                     del self.receipts[next(iter(self.receipts))]
                 file.unlink(missing_ok=True)
-            for file in self.catalog.folder.glob("????????.json"):
-                change = file.stat().st_mtime_ns
-                if self.revision.get(file.stem) != change:
-                    self.shelf.enqueue(file.stem, str(change))
-                    self.revision[file.stem] = change
-                    self.changed.set()
+            # Publish the first snapshot before inspecting any PDF. On later
+            # passes update jobs first so the panel reflects new attachments.
+            initial = last is None
+            if not initial:
+                try:
+                    self.sync_catalog()
+                except (OSError, sqlite3.OperationalError):
+                    # A busy file or database is retried on the next scan.
+                    pass
             selected = (
                 current.get("parent"),
                 current.get("attachment"),
                 (self.root / "drafts").stat().st_mtime_ns,
             )
-            if selection != selected or self.changed.is_set():
+            if not initial and (selection != selected or self.changed.is_set()):
                 self.changed.clear()
                 selection = selected
                 try:
@@ -1137,7 +1486,8 @@ class Home:
                     panel = dict(status="waiting")
                     self.changed.set()
             view = dict(
-                session=current.get("session"),
+                session=self.session,
+                pid=os.getpid(),
                 receipts=self.receipts,
                 panel=panel,
                 grants=self.grants,
@@ -1149,6 +1499,9 @@ class Home:
                     for k in (
                         "parser",
                         "auto",
+                        "existing",
+                        "incoming",
+                        "paused",
                         "manual_cards",
                         "mineru_upload",
                         "reader",
@@ -1162,25 +1515,47 @@ class Home:
                 message=self.status,
             )
             serial = compact(view)
-            if last != serial:
-                save_json(self.root / "view.json", view)
-                last = serial
-            time.sleep(0.8)
+            if last != serial or time.monotonic() - last_touch >= 4:
+                try:
+                    if last != serial:
+                        save_json(view_path, view)
+                    else:
+                        # An idle shelf is healthy. Signal liveness without rewriting its content.
+                        os.utime(view_path)
+                except (FileNotFoundError, PermissionError):
+                    # A temporarily locked snapshot must not lose command receipts.
+                    last = None
+                    self.stop.wait(0.5)
+                    continue
+                last_touch = time.monotonic()
+            last = serial
+            if not initial:
+                self.stop.wait(0.8)
 
 
 def main():
     import msvcrt
 
     root = Path(sys.argv[1]).resolve()
+    session = sys.argv[2] if len(sys.argv) > 2 else context(root).get("session")
+    deadline = time.monotonic() + 6
     with (root / "home.lock").open("a+b") as lock:
+        while True:
+            current = context(root)
+            if current.get("closed") or current.get("session") != session:
+                return
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    save_json(root / "fault.json", dict(session=session, error="service_busy"))
+                    return
+                time.sleep(0.15)
         try:
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        except OSError:
-            return
-        try:
-            Home(root).watch()
+            Home(root).watch(session)
         except Exception as exc:
-            save_json(root / "fault.json", dict(error=type(exc).__name__))
+            save_json(root / "fault.json", dict(session=session, error=type(exc).__name__))
             raise
 
 

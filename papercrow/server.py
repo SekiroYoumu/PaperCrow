@@ -206,7 +206,7 @@ def create_server(desk):
         detail: str = "context",
         keywords: list[str] | None = None,
     ) -> str:
-        """Search local original sentences or table rows, no model. Default all readable PDFs.
+        """Search local originals. Zotero indexes this paper locally on demand. Retry indexing. No model. Default all readable PDFs.
         Supply up to eight likely original phrases in keywords for unfamiliar Chinese terms.
         detail brief, context or passage. limit 1..8 anchors, budget 200..6000 JSON chars.
         Context may add non-contiguous supporting sentences. A miss is inconclusive."""
@@ -292,7 +292,7 @@ def create_server(desk):
     @server.tool(annotations=readonly, structured_output=False)
     def figure(
         parent: str,
-        attachment: str,
+        attachment: str | None = None,
         library: str = "users/0",
         at: str | None = None,
         page: int | None = None,
@@ -302,7 +302,7 @@ def create_server(desk):
         row: str | None = None,
         following: bool = False,
     ):
-        """View Fig 1 / Supplementary Fig. 41 / Table S2 via at (choose_pages means ambiguous), or 1-based PDF page even if unparsed. Pass gallery version.
+        """View Fig 1 / Supplementary Fig. 41 / Table S2 via at (choose_pages means ambiguous), or 1-based PDF page even if unparsed. Omit attachment for an available main PDF. Explicit attachment and version are strict.
         For staged DOCX use library local/0 and at e.g. Fig S3. Send display.html to T3 html_preview and html_render.
         Optional region [left,top,right,bottom] normalized to displayed image. Keep axes/legends.
         row requests simple table text. following shows this and next page together."""
@@ -463,7 +463,7 @@ def create_server(desk):
                 angles: dict[str, list[str]] | None = None,
                 challenge: bool = False,
             ) -> str:
-                """Search papercrow-index snapshot. recall or associate with query, discover without.
+                """Search local shelf by DOI, title, metadata or text. Coverage counts indexed parents and full text. Metadata leads are not evidence. recall or associate with query, discover without.
                 Associate accepts angles {direction: [original terms]} or challenge=true for up to
                 two leads with a possible control. This heuristic is not scientific validation.
                 Supply English keywords for cross-language search. Role main/candidate/supplement/translation/preprint

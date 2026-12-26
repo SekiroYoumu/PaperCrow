@@ -6,7 +6,7 @@
 
 ## 连接与授权
 
-Zotero 插件版先用 `current({})` 读取选中条目、附件就绪状态及本配对权限。`first_page({})` 直接返回当前 PDF 原页。遇到多份附件时请研究者在 Zotero 中明确选中一份。个人库的本机索引只包含已整理的条目。遇到 `card_pending` 等同一项任务完成后重取。
+找库里的论文，直接从 `recall` 开始，无需在 Zotero 中先选中它。研究者说“当前这篇”时，用 `current({})` 读取选中条目、附件就绪状态及本配对权限，`first_page({})` 打开首页。遇到 `card_pending` 等同一项任务完成后重取。
 
 **右键递送**　`current({"delivered":true})` 获取这个 MCP 连接最近收到的文献，`first_page({"delivered":true})` 打开对应首页。普通 `current({})` 仍反映 Zotero 实时选择，同时提供 `connection` 短编号与 `delivery` 定位。递送为空时显式请求返回 `no_delivery`。支持资源的客户端可以监听 `notifications/resources/list_changed` 后调用 `resources/list` 和 `resources/read`，取回本次 `papercrow://delivery/…` 对应的条目。递送不会改变项目权限。
 
@@ -24,9 +24,13 @@ Zotero 插件版先用 `current({})` 读取选中条目、附件就绪状态及�
 
 | 工具 | 参数 | 下一步 |
 | --- | --- | --- |
-| `recall` | `{"query":"<题名或关键词>"}` | 从 `items` 核对题名，取 `parent`。这是索引快照，片段只作线索。 |
+| `recall` | `{"query":"<DOI、题名或关键词>"}` | DOI 和完整题名优先。核对 `items` 中的条目，取 `parent`。相同 DOI 可能有多个条目。 |
 | `inspect` | `{"parent":"<parent>"}` | 从 `attachments` 看 `role`、`cache`，取所需附件的 `key`。核对正文、补充材料和译本。 |
-| `figure` | `{"parent":"<parent>","attachment":"<key>","page":1}` | 直接展示返回的 PDF 第一页。页码从 1 开始，无需预先解析。 |
+| `figure` | `{"parent":"<parent>","page":1}` | 直接打开 PDF 原页，页码从 1 开始。省略附件时可尝试本机可用的正文副本。复查时带上返回的 `attachment` 和 `version`，锁定同一份文件。 |
+
+在 Zotero 插件版中，`coverage.metadata` 是当前可查的题录数，`coverage.fulltext` 是其中至少有一份可查文字的文献数，可能只有 SI。若 `coverage.scan.complete` 为假，连同 `scan.total` 说明建库进度。按角色搜索时另看 `role_fulltext`。出现 `text_block_limit` 表示原文候选块达到上限，可以收窄条件。没有命中时，说明查了多大范围。
+
+每条结果的 `pdf` 表示文件登记与本机可用情况，`local` 只确认文件在场。`readable` 表示已有可查文字。`card_kind` 为空、`excerpt`、`ai` 分别表示无卡、本机摘录和 AI 卡片。题录和命中片段只作线索。
 
 要浏览已有卡片，用 `browse` 传 `{"parents":["<parent>"]}`。也可改传 `{"collection":"<分类键>"}` 或 `{"saved":true}`，三选一。缺卡时直接查附件。加 `full=true` 仅展开单篇。
 
@@ -36,7 +40,7 @@ Zotero 插件版先用 `current({})` 读取选中条目、附件就绪状态及�
 
 | 工具 | 参数 | 怎么用 |
 | --- | --- | --- |
-| `locate` | `{"parent":"<parent>","query":"<要查的事实>"}` | 在已解析的附件里找原句或表格行。默认附相关上下文，可能来自不同段落。取 `hits[].id`。 |
+| `locate` | `{"parent":"<parent>","query":"<要查的事实>"}` | 插件版会优先在本机处理这篇。若收到 `status=indexing`，按 `retry_after_seconds` 等待后重试原请求。取 `hits[].id`。 |
 | `read` | `{"evidence_id":"<id>","context":1}` | 回到原文，`context` 可取 0–2。同一篇的多处证据可用 `evidence_ids` 一次核对。 |
 | `gallery` | `{"parent":"<parent>"}` | 浏览缩略图。选中后保留同一条记录的附件、位置和版本。 |
 | `figure` | `{"parent":"<parent>","attachment":"<attachment>","at":"<at>","version":"<version>"}` | 打开对应图表。若只返回图注，改用 `page` 查看 PDF 原页。暂存的补充材料沿用 `staged` 返回的库和条目。 |

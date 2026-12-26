@@ -207,55 +207,220 @@ function selected() {
   if (!parent.isRegularItem() && !parent.isPDFAttachment()) return {};
   return { parent: parent.key, attachment: item.isPDFAttachment() ? item.key : "" };
 }
-async function publish(key) {
-  const item = Zotero.Items.getByLibraryAndKey(Zotero.Libraries.userLibraryID, key);
-  const target = path("catalog", key + ".json");
-  if (!item || item.deleted || item.parentItemID) {
-    if (await IOUtils.exists(target)) await write("catalog/" + key + ".json", { deleted: true });
-    return;
+function onShelf(item) {
+  return (
+    item &&
+    item.libraryID === Zotero.Libraries.userLibraryID &&
+    !item.deleted &&
+    !item.parentItemID &&
+    (item.isRegularItem() || item.isPDFAttachment())
+  );
+}
+async function shelfItems() {
+  const library = Zotero.Libraries.userLibraryID;
+  await Zotero.Libraries.get(library).waitForDataLoad("item");
+  return (await Zotero.Items.getAll(library, true, false)).filter(onShelf);
+}
+async function sameLibrary() {
+  // Older releases only recorded the data directory in their heartbeat.
+  // Check it before the first new heartbeat can overwrite that binding.
+  const origin = path("shelf-origin.json");
+  const binding = (await IOUtils.exists(origin)) ? origin : path("context.json");
+  if (!(await IOUtils.exists(binding))) return true;
+  const saved = await IOUtils.readJSON(binding);
+  return saved.data === Zotero.DataDirectory.dir && saved.library === Zotero.Libraries.userLibraryID;
+}
+
+// The boundary is the first personal-library snapshot, not the time we happen
+// to visit a row. Include trash and children so a restore or reparenting
+// cannot turn an old PDF into a new, automatically delegated paper.
+async function startCatalog() {
+  if (PC.scan || PC.scanning) return;
+  PC.scanning = true;
+  try {
+    const library = Zotero.Libraries.userLibraryID;
+    const data = Zotero.DataDirectory.dir;
+    const origin = path("shelf-origin.json");
+    const saved = (await IOUtils.exists(origin)) && (await IOUtils.readJSON(origin).catch(() => null));
+    if (
+      saved?.data === data &&
+      saved.library === library &&
+      Array.isArray(saved.keys) &&
+      saved.keys.every((key) => /^[A-Z0-9]{8}$/.test(key))
+    ) {
+      PC.origin = new Set(saved.keys);
+    } else {
+      const ids = await Zotero.Items.getAll(library, false, true, true);
+      // Some Zotero versions return item objects even when IDs are requested.
+      // A missing mapping must never grant permission to send an old paper.
+      const keys = ids.map((id) => {
+        const row = typeof id === "object" ? id : Zotero.Items.getLibraryAndKeyFromID(id);
+        if (row?.libraryID !== library || !row.key) throw Error("个人库已变动，正在重新核对。");
+        return row.key;
+      });
+      if (stopping) return;
+      await write("shelf-origin.json", { data, library, keys });
+      PC.origin = new Set(keys);
+    }
+    const members = new Set((await shelfItems()).map((item) => item.key));
+    await IOUtils.makeDirectory(path("catalog"), { ignoreExisting: true });
+    const disk = new Set();
+    for (const f of await IOUtils.getChildren(path("catalog"))) {
+      const m = PathUtils.filename(f).match(/^([A-Z0-9]{8})\.json$/);
+      if (m) disk.add(m[1]);
+    }
+    if (stopping) return;
+    // Each atomically published entry is its own checkpoint. Resume missing
+    // entries first, then reconcile edits and deletions made while offline.
+    const pending = new Set();
+    const done = new Set();
+    for (const key of members) (disk.has(key) ? done : pending).add(key);
+    for (const key of disk) (members.has(key) ? pending : PC.queue).add(key);
+    PC.scan = { members, done, pending, groups: new Map() };
+    saveProgress();
+  } catch (e) {
+    Zotero.logError(e);
+    PC.retryScan = Date.now() + 5000;
+  } finally {
+    PC.scanning = false;
   }
+}
+function saveProgress() {
+  const s = PC.scan;
+  if (!s || stopping || s.saving) return;
+  const complete = !s.pending.size && !PC.queue.size && !PC.publishing?.size;
+  const progress = { total: s.members.size, done: s.done.size, complete };
+  const stamp = JSON.stringify(progress);
+  if (stamp === s.saved) return;
+  s.saving = true;
+  write("scan.json", progress)
+    .then(() => {
+      s.saved = stamp;
+      s.saving = false;
+      saveProgress();
+    })
+    .catch((e) => {
+      s.saving = false;
+      Zotero.logError(e);
+    });
+}
+async function pdfInventory(item) {
   const files = [];
   for (const id of item.isRegularItem() ? item.getAttachments() : [item.id]) {
     const a = Zotero.Items.get(id);
     if (!a || a.deleted || !a.isPDFAttachment()) continue;
-    let local = "",
-      stamp = 0;
+    let filename = "PDF",
+      local = "",
+      stamp = 0,
+      timeout;
     try {
-      local = (await a.getFilePathAsync()) || "";
-      if (local) {
-        const s = await IOUtils.stat(local);
-        stamp = [s.size, s.lastModified];
+      filename = a.attachmentFilename || filename;
+      const candidate = a.getFilePath();
+      if (candidate) {
+        const s = await Promise.race([
+          IOUtils.stat(candidate),
+          new Promise((resolve) => (timeout = setTimeout(resolve, 3000))),
+        ]);
+        if (s?.type === "regular") {
+          local = candidate;
+          stamp = [s.size, s.lastModified];
+        }
       }
     } catch {
-      local = "";
+      // Keep the attachment even when the local file is missing.
+    } finally {
+      clearTimeout(timeout);
     }
     files.push({
       key: a.key,
       title: a.getField("title") || "",
-      filename: a.attachmentFilename || "PDF",
+      filename,
       path: local,
       stamp,
     });
-    PC.parents.set(a.id, key);
+  }
+  return files;
+}
+function cohort(item, files) {
+  return !PC.origin || PC.origin.has(item.key) || files.some((f) => PC.origin.has(f.key))
+    ? "existing"
+    : "incoming";
+}
+// Setup preview. Count locally present files without reading bytes, writing
+// catalog entries, selecting items, or starting the service.
+async function census(all = false) {
+  const result = { total: 0, readable: 0, files: 0, localKeys: {} };
+  const items = await shelfItems();
+  for (let i = 0; i < items.length; i += 6) {
+    if (stopping) throw Error("纸鸦已停止。");
+    await Promise.all(
+      items.slice(i, i + 6).map(async (item) => {
+        const files = await pdfInventory(item);
+        if (!all && cohort(item, files) !== "existing") return;
+        result.total++;
+        const local = files.filter((f) => f.path);
+        if (!local.length) return;
+        result.readable++;
+        result.files += local.length;
+        result.localKeys[item.key] = Object.fromEntries(local.map((f) => [f.key, f.stamp]));
+      }),
+    );
+  }
+  return result;
+}
+function shelfAuthors(item) {
+  if (!item.isRegularItem()) return [];
+  const creators = item.getCreatorsJSON();
+  const primary = Zotero.CreatorTypes.getPrimaryIDForType(item.itemTypeID);
+  const role = primary && Zotero.CreatorTypes.getName(primary);
+  const names = creators
+    .filter((c) => c.creatorType === "author" || (role && c.creatorType === role))
+    .map((c) => c.name || [c.firstName, c.lastName].filter(Boolean).join(" "))
+    .filter(Boolean);
+  if (names.length) return names;
+  const byline = item.getField("firstCreator", true);
+  return byline ? [byline] : [];
+}
+async function publish(key) {
+  const item = Zotero.Items.getByLibraryAndKey(Zotero.Libraries.userLibraryID, key);
+  const target = path("catalog", key + ".json");
+  const previous = await IOUtils.readJSON(target).catch(() => null);
+  if (!onShelf(item)) {
+    if (!stopping && !previous?.deleted && (previous || (await IOUtils.exists(target))))
+      await write("catalog/" + key + ".json", { deleted: true });
+    return false;
+  }
+  for (const id of item.isRegularItem() ? item.getAttachments() : [item.id]) PC.parents.set(id, key);
+  const files = await pdfInventory(item);
+  const tags = item.getTags();
+  const collections = item.getCollections().map((id) => Zotero.Collections.get(id)).filter(Boolean);
+  const groups = new Map();
+  for (let c of collections) {
+    while (c && !c.deleted && !groups.has(c.id)) {
+      groups.set(c.id, c.name);
+      if (PC.scan) {
+        if (!PC.scan.groups.has(c.id)) PC.scan.groups.set(c.id, new Set());
+        PC.scan.groups.get(c.id).add(key);
+      }
+      c = c.parentID && Zotero.Collections.get(c.parentID);
+    }
   }
   const data = {
-    title: item.getField("title"),
-    date: item.getField("date") || "",
+    title: item.getField("title", false, true) || files[0]?.filename || "",
+    date: item.getField("date", false, true) || "",
     doi: item.getField("DOI") || "",
-    authors: item
-      .getCreators()
-      .filter((c) => c.creatorTypeID === 1)
-      .map((c) => c.lastName),
-    collections: item.getCollections().map((id) => Zotero.Collections.get(id).key),
+    abstract: item.getField("abstractNote") || "",
+    authors: shelfAuthors(item),
+    tags: tags.filter((t) => !t.type).map((t) => t.tag),
+    imported: tags.filter((t) => t.type).map((t) => t.tag),
+    collections: collections.filter((c) => !c.deleted).map((c) => c.key),
+    folders: [...groups.values()],
+    cohort: cohort(item, files),
     files,
   };
-  if (!files.length && !(await IOUtils.exists(target)) && key !== selected().parent) return;
-  if (
-    (await IOUtils.exists(target)) &&
-    JSON.stringify(await IOUtils.readJSON(target)) === JSON.stringify(data)
-  )
-    return;
-  await write("catalog/" + key + ".json", data);
+  if (!stopping && JSON.stringify(previous) !== JSON.stringify(data))
+    await write("catalog/" + key + ".json", data);
+  return true;
 }
 async function heartbeat(closed = false) {
   await write("context.json", {
@@ -267,94 +432,197 @@ async function heartbeat(closed = false) {
     closed,
   });
 }
-async function begin() {
-  if (PC.starting) return;
+// PDF paths can be offline or cloud-backed. Keep their I/O out of the service
+// heartbeat and limit pending work even when a filesystem call never returns.
+function syncCatalog(priority) {
+  const busy = (PC.publishing ??= new Set());
+  if (!PC.scan && PC.retryScan && Date.now() >= PC.retryScan) startCatalog();
+  if (busy.size || view.settings.paused) saveProgress();
+  if (priority) PC.queue.add(priority);
+  if (PC.scanning || (!PC.scan && PC.retryScan) || (PC.scan && !PC.lastSeen)) return;
+  if (view.settings.paused && PC.scan) {
+    // Pausing the backfill must not leave a trashed item or replaced PDF
+    // available to an Agent. Defer only not-yet-published entries.
+    for (const key of PC.queue) {
+      if (PC.scan.members.has(key) && !PC.scan.done.has(key)) {
+        PC.scan.pending.add(key);
+        PC.queue.delete(key);
+      }
+    }
+  }
+  let count = 24;
+  function start(key) {
+    if (busy.has(key)) return;
+    count--;
+    PC.queue.delete(key);
+    PC.scan?.pending.delete(key);
+    busy.add(key);
+    publish(key)
+      .then((present) => {
+        if (PC.scan) {
+          for (const set of [PC.scan.members, PC.scan.done]) {
+            if (present) set.add(key);
+            else set.delete(key);
+          }
+        }
+      })
+      .catch((error) => {
+        Zotero.logError(error);
+        PC.scan?.pending.add(key);
+        count = 0;
+      })
+      .finally(() => {
+        busy.delete(key);
+        pump();
+        if (!busy.size) saveProgress();
+      });
+  }
+  function pump() {
+    if (stopping) return;
+    const batches = [PC.queue];
+    if (!view.settings.paused && PC.scan) batches.push(PC.scan.pending);
+    for (const batch of batches) {
+      for (const key of batch) {
+        if (busy.size >= 7 || count <= 0) return;
+        start(key);
+      }
+    }
+  }
+  if (priority && PC.queue.has(priority) && busy.size < 8) start(priority);
+  pump();
+  if (!busy.size) saveProgress();
+}
+
+async function begin(automatic = false) {
+  if (PC.starting || stopping) return;
   PC.starting = true;
   try {
+    if (!automatic) PC.restarts = 0;
     PC.error = "";
+    if (!(await sameLibrary())) {
+      PC.enabled = false;
+      PC.error = "这份配置属于另一资料库。请切回原数据目录，或为新资料库使用独立的 Zotero 配置。";
+      return;
+    }
+    startCatalog();
     await prepare();
     for (const dir of ["catalog", "commands", "drafts"])
       await IOUtils.makeDirectory(path(dir), { ignoreExisting: true });
-    await heartbeat();
-    PC.lastLaunch = Date.now();
-    await IOUtils.remove(path("fault.json"), { ignoreAbsent: true });
-    if (!runtime?.isRunning) {
-      runtime = Components.classes["@mozilla.org/process/util;1"].createInstance(
-        Components.interfaces.nsIProcess,
-      );
-      runtime.init(file(path("app", "pythonw.exe")));
-      const args = ["-I", "-m", "papercrow.home", root];
-      runtime.runwAsync(args, args.length);
+    if (stopping) return;
+    if (PC.retireLegacy) {
+      // A pre-0.6.2 worker only understands "closed". Give it a full polling
+      // interval to release the profile lock before issuing the next lease.
+      await heartbeat(true);
+      await Zotero.Promise.delay(1300);
+      PC.retireLegacy = false;
+      if (stopping) return;
     }
+    PC.session = Zotero.Utilities.randomString(24);
+    PC.stamp = PC.lastSeen = PC.selected = null;
+    await IOUtils.remove(path("fault.json"), { ignoreAbsent: true });
+    await heartbeat();
+    if (stopping) return;
+    PC.lastLaunch = Date.now();
+    runtime = Components.classes["@mozilla.org/process/util;1"].createInstance(
+      Components.interfaces.nsIProcess,
+    );
+    runtime.init(file(path("app", "pythonw.exe")));
+    const args = ["-I", "-m", "papercrow.home", root, PC.session];
+    runtime.runwAsync(args, args.length);
+    if (!timer) timer = setInterval(tick, 520);
     PC.enabled = true;
     await IOUtils.writeUTF8(path("consent"), "local");
-    for (const f of await IOUtils.getChildren(path("catalog"))) {
-      const m = PathUtils.filename(f).match(/^([A-Z0-9]{8})\.json$/);
-      if (m) PC.queue.add(m[1]);
-    }
-    PC.selected = "";
-    await tick();
   } catch (e) {
+    PC.enabled = false;
     report(e);
   } finally {
     PC.starting = false;
     render();
   }
 }
+
 async function tick() {
-  if (stopping || visiting || !PC.enabled) return;
+  if (stopping || visiting || PC.starting || !PC.enabled) return;
   visiting = true;
+  const session = PC.session;
   try {
     const s = selected(),
       key = JSON.stringify(s);
-    if (key !== PC.selected || Date.now() - PC.beat > 4000) {
-      if (s.parent) await publish(s.parent);
-      if (stopping) return;
+    const changed = key !== PC.selected || Date.now() - PC.beat > 4000;
+    if (changed) {
       await heartbeat();
       PC.beat = Date.now();
       PC.selected = key;
     }
-    for (let k of Array.from(PC.queue).slice(0, 18)) {
-      if (stopping) return;
-      PC.queue.delete(k);
-      await publish(k);
-    }
-    if (
-      (!runtime?.isRunning && Date.now() - PC.lastLaunch > 4500) ||
-      (view.session !== PC.session && Date.now() - PC.lastLaunch > 30000)
-    ) {
-      PC.error = "本机服务已退出，请重试。";
+    if (stopping || PC.starting || PC.session !== session) return;
+    syncCatalog(changed && s.parent);
+
+    if (!runtime?.isRunning) {
+      if (Date.now() - PC.lastLaunch < 1500) return;
+      if (PC.restarts >= 2 && PC.error) return;
+      const fault = await IOUtils.readJSON(path("fault.json")).catch(() => null);
+      if (stopping || PC.starting || PC.session !== session) return;
+      const reason = fault?.session === session ? fault.error : "";
+      PC.retireLegacy = reason === "service_busy";
+      if (PC.restarts < 2) {
+        PC.restarts++;
+        // Recheck missing or damaged runtime files once if Python could not start.
+        if (!reason && !PC.lastSeen) PC.refresh = true;
+        await begin(true);
+        return;
+      }
+      PC.error = PC.retireLegacy
+        ? "上次的服务仍在退出。请稍后重试。"
+        : "本机服务已退出" + (reason ? "（" + reason + "）" : "") + "，请重试。";
       render();
       return;
     }
+
+    // A slow first response may arrive after the warning. Keep polling and
+    // accept only this launch's snapshots, including after a manual retry.
     if (await IOUtils.exists(path("view.json"))) {
       const stamp = (await IOUtils.stat(path("view.json"))).lastModified;
       if (stamp !== PC.stamp) {
         const fresh = await IOUtils.readJSON(path("view.json"));
-        if (fresh.session !== PC.session) return;
-        Object.assign(view, fresh);
-        PC.stamp = stamp;
-        render();
+        if (stopping || PC.starting || PC.session !== session) return;
+        // Older workers could echo a new session while still holding the lock.
+        if (fresh.session === session && fresh.pid === runtime.pid) {
+          Object.assign(view, fresh);
+          PC.stamp = stamp;
+          PC.lastSeen = Date.now();
+          if (PC.lastSeen - PC.lastLaunch >= 12000) PC.restarts = 0;
+          PC.error = "";
+          render();
+          return;
+        }
       }
     }
+    if (!PC.error && Date.now() - (PC.lastSeen || PC.lastLaunch) > 30000) {
+      PC.error = "本机服务响应较慢。可继续等待，或重试连接。";
+      render();
+    }
   } catch (e) {
-    report(e);
+    if (!stopping && !PC.starting && session === PC.session) {
+      report(e);
+      render();
+    }
   } finally {
     visiting = false;
   }
 }
 async function command(action, data = {}) {
-  if (!PC.enabled || !runtime?.isRunning) throw Error("本机服务未就绪，请从插件设置重试。");
+  if (!PC.enabled || PC.starting || !runtime?.isRunning) throw Error("本机服务未就绪，请从插件设置重试。");
+  const session = PC.session;
   const id = Date.now() + "-" + Zotero.Utilities.randomString(8);
   const deadline = Date.now() + 20000;
   await write("commands/" + id + ".json", {
     action,
     ...data,
-    session: PC.session,
+    session,
     expires: deadline / 1000,
   });
-  while (Date.now() < deadline + 2000 && !stopping) {
-    const reply = view.receipts?.[id];
+  while (Date.now() < deadline + 2000 && !stopping && session === PC.session) {
+    const reply = view.session === session && view.receipts?.[id];
     if (reply) {
       if (!reply.ok) throw Error(reply.message);
       return reply.message;
@@ -412,32 +680,40 @@ async function startup({ rootURI, version, id }, reason) {
         },
       });
       listener = Zotero.Notifier.registerObserver(
-        {
-          notify(event, type, ids, extra) {
-            if (!PC.enabled || type !== "item") return;
-            for (const i of ids) {
-              const item = Zotero.Items.get(i);
-              if (PC.parents.has(i)) PC.queue.add(PC.parents.get(i));
-              if (
-                item &&
-                item.libraryID === Zotero.Libraries.userLibraryID &&
-                (item.isRegularItem() || item.isPDFAttachment())
-              )
-                PC.queue.add(item.parentItem?.key || item.key);
-              else if (extra?.[i]?.libraryID === Zotero.Libraries.userLibraryID && extra[i].key)
-                PC.queue.add(extra[i].key);
-            }
-          },
-        },
-        ["item"],
+        { notify: catalogChanged },
+        ["item", "item-tag", "collection-item", "collection", "file"],
         "PaperCrow",
       );
-      timer = setInterval(tick, 520);
       // The old local-only consent predates the setup form. It does not mean setup finished.
       if (PC.configured) await begin();
       else show();
     })
-    .catch(report);
+    .catch((error) => {
+      report(error);
+      render();
+    });
+}
+function catalogChanged(event, type, ids, extra) {
+  if (!PC.enabled && !PC.starting) return;
+  if (type === "file" && event !== "download") return;
+  const library = Zotero.Libraries.userLibraryID;
+  for (const id of ids) {
+    if (type === "collection") {
+      for (const key of PC.scan?.groups.get(Number(id)) || []) PC.queue.add(key);
+      continue;
+    }
+    const i = Number(String(id).split("-")[type === "collection-item" ? 1 : 0]);
+    if (!i) continue;
+    if (PC.parents.has(i)) PC.queue.add(PC.parents.get(i));
+    const ref = Zotero.Items.getLibraryAndKeyFromID(i) || extra?.[id];
+    if (ref?.libraryID !== library || !ref.key) continue;
+    const item = Zotero.Items.get(i);
+    if (!item || PC.scan?.members.has(ref.key)) PC.queue.add(ref.key);
+    if (item && (item.isRegularItem() || item.isPDFAttachment())) {
+      PC.queue.add(item.parentItem?.key || item.key);
+      if (onShelf(item)) PC.scan?.members.add(item.key);
+    }
+  }
 }
 function activeAgents() {
   return (view.active || []).filter((a) => view.grants[a.uid]).sort((a, b) => b.active - a.active);
@@ -570,6 +846,12 @@ async function runItemAction(w, action, selection, target) {
   while (!ready() && matches() && Date.now() < end && !stopping) await Zotero.Promise.delay(120);
   if (!matches() || stopping) return;
   if (!ready()) throw Error("纸鸦还在整理这篇论文，请稍后再试。");
+  if (view.panel.job === "catalog" && view.panel.files.length && view.settings.reader) {
+    await command("retry", { parent: selection.parent, revision: String(Date.now()) });
+    while ((view.panel.job === "catalog" || !ready()) && matches() && Date.now() < end && !stopping)
+      await Zotero.Promise.delay(120);
+    if (!matches() || stopping) return;
+  }
   const p = view.panel;
   const plan = cardPlan(p);
   if (!plan.model) {
@@ -897,10 +1179,11 @@ function draw(body) {
     plan;
   const actions = p.points?.length ? fold(box, "附件与操作", "files") : box;
   if (actions !== box) actions.open = opened.has("pc-files");
-  if (!busy && p.files.length && (!ambiguous || resolve)) {
+  const cold = p.job === "catalog";
+  if (!busy && p.files.length && (cold || !ambiguous || resolve)) {
     button(
       (eligible && local) || retrySI || actions === box ? row : actions,
-      retrySI
+      cold ? "在本机阅读" : retrySI
         ? "补读补充材料"
         : eligible
           ? local
@@ -913,7 +1196,7 @@ function draw(body) {
             : "重新检查",
       async () => {
         if (selected().parent !== p.parent) return;
-        if (eligible) {
+        if (!cold && eligible) {
           return makeCard(w, p, plan);
         } else {
           await publish(p.parent);
@@ -925,14 +1208,14 @@ function draw(body) {
     );
   }
   if (busy) small(box, "正在整理这篇论文，可以先打开原文。", "progress");
-  if (!p.files.length) small(box, "还没有 PDF。添加附件后会自动整理。");
+  if (!p.files.length) small(box, "仅有题录，尚未添加 PDF。");
   if (
     p.card_error === "card_stale" ||
     p.files.some((f) => f.state === "evidence_changed") ||
     trouble.includes("evidence_changed")
   )
     small(box, "原文或附件已更改，请更新并重新核对出处。", "warning");
-  if (!busy && ambiguous) {
+  if (!busy && !cold && ambiguous) {
     if (p.role_conflict) small(box, "有 PDF 的首页 DOI 与条目不符，请先检查附件是否放错了论文。");
     else if (p.failure === "roles_uncertain")
       small(box, "首页证据不足，尚未确定正文。可在 Zotero 中把对应附件命名为“正文”或“补充材料”。");
@@ -1156,7 +1439,15 @@ function drawRecords(box, p, opened) {
 }
 function render() {
   // A connection pulse or another project's activity must not collapse an open quote.
-  const state = JSON.stringify([view.panel, view.settings, view.grants, PC.error, PC.enabled, selected()]);
+  const state = JSON.stringify([
+    view.panel,
+    view.settings,
+    view.grants,
+    PC.error,
+    PC.enabled,
+    view.session === PC.session,
+    selected(),
+  ]);
   if (state !== PC.rendered) {
     PC.rendered = state;
     for (const [body] of PC.bodies) if (body.isConnected) draw(body);
@@ -1166,6 +1457,7 @@ function render() {
   paintQueue(panel);
   if (
     (PC.error && panel.dataset.state !== "error") ||
+    (!PC.error && panel.dataset.state === "error") ||
     (panel.dataset.state === "waiting" && view.session === PC.session)
   ) {
     paintPreferences();
@@ -1584,7 +1876,6 @@ async function directoryData() {
         flags: marks.length ? marks : ["none"],
       });
     }
-    if (!files.length) continue;
     const groups = new Set();
     for (let id of item.getCollections()) {
       while (id && !groups.has(id)) {
@@ -1594,7 +1885,7 @@ async function directoryData() {
     }
     const creators = item.isRegularItem() ? item.getCreators() : [];
     const author = creators.find((c) => c.creatorTypeID === 1) || creators[0];
-    const title = item.getField("title") || files[0].name;
+    const title = item.getField("title") || files[0]?.name || "无题名";
     const year = item.isRegularItem() ? item.getField("date")?.match(/\d{4}/)?.[0] || "" : "";
     const added = item.dateAdded?.slice(0, 10) || "";
     const by = author?.lastName || author?.firstName || "";
@@ -1602,6 +1893,7 @@ async function directoryData() {
       title,
       year,
       ...creators.map((c) => c.lastName + " " + c.firstName),
+      item.getField("DOI") || "",
       ...files.map((f) => f.name),
     ]
       .join(" ")
@@ -1626,7 +1918,12 @@ function paintQueue(panel) {
   const node = panel.querySelector("#pc-queue");
   if (!node) return;
   const q = view.queue || {};
+  const pause = panel.querySelector("#pc-pause");
+  if (pause) pause.textContent = view.settings.paused ? "继续" : "暂停";
   const text = [
+    (view.settings.paused ? "已暂停 · " : "") + "可查题录 " + (q.indexed || 0) +
+      (q.scan?.total != null ? " / " + q.scan.total : "") + " 篇",
+    q.waiting && "待处理 " + q.waiting + " 篇",
     q.mode &&
       (q.mode === "manual" ? "正在建卡" : q.mode === "auto" ? "正在检查预读条件" : "本机处理中") +
         " · " +
@@ -1640,7 +1937,11 @@ function paintQueue(panel) {
   if (node.textContent !== text) node.textContent = text;
 }
 function directoryPage(panel, status) {
-  small(panel, "").id = "pc-queue";
+  const queue = el(panel, "div", "", "display:flex;align-items:center;gap:10px;");
+  small(queue, "").id = "pc-queue";
+  button(queue, "暂停", async () => {
+    status.textContent = await command("pause", { paused: !view.settings.paused });
+  }, "pause");
   paintQueue(panel);
   let data,
     selected = 0,
@@ -1658,7 +1959,7 @@ function directoryPage(panel, status) {
   const controls = el(panel, "div", "", "", "directory-controls");
   const search = input(controls, "search");
   search.type = "search";
-  search.placeholder = "搜索标题、作者、年份或文件名";
+  search.placeholder = "搜索标题、作者、年份、DOI 或文件名";
   search.setAttribute("aria-label", search.placeholder);
   const order = input(controls, "order", "added", [
     ["added", "最近添加"],
@@ -2103,7 +2404,17 @@ function settingsPage(panel, status, first) {
     status.textContent = "";
     delete status.dataset.tone;
   }
-  if (first) small(panel, "选一篇论文，纸鸦会在条目右侧显示摘录和出处。");
+  if (first) small(panel, "个人文库的题录会在本机建好目录。按需阅读时，查到哪篇，再读哪篇。");
+  const levels = [
+    ["demand", "按需阅读（推荐）"],
+    ["index", "提前索引全文"],
+    ["cards", "提前生成 AI 卡片"],
+  ];
+  const depth = el(panel, "div", "", "display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:12px;");
+  const existing = field(depth, "已有文献", "existing", settings.existing || "demand", levels);
+  const incoming = field(depth, "以后新增", "incoming", settings.incoming || "demand", levels);
+  const localHint = small(panel, "");
+  const wantsAI = () => [existing, incoming].some((field) => field.value === "cards");
   const parser = choice(panel, "PDF 解析", "parser", settings.parser, [
     ["embedded", "本机提取文字"],
     ["mineru", "MinerU 云解析"],
@@ -2136,12 +2447,13 @@ function settingsPage(panel, status, first) {
   const custom = el(ai, "div");
   const compat = compatibleForm(custom, status, settings, () => {
     edited();
-    if (auto) auto.checked = false;
     manual.checked = false;
     updateConsent();
   });
   const manual = check(ai, "manual-cards", "始终允许手动建卡和更新", !!settings.manual_cards);
-  const auto = first ? null : check(ai, "auto", "自动预读新处理的正文和补充材料", settings.auto);
+  function resetCards() {
+    for (const field of [existing, incoming]) if (field.value === "cards") field.value = "demand";
+  }
   const consentHint = small(ai, "");
   function updateConsent() {
     const changed =
@@ -2149,9 +2461,12 @@ function settingsPage(panel, status, first) {
       (model.value === "compatible" &&
         (custom.querySelector("#pc-model-id")?.value !== settings.target?.model ||
           custom.querySelector("#pc-base-url")?.value !== settings.target?.base_url));
+    localHint.textContent = wantsAI()
+      ? "建卡前会核对模型和发送范围。已有文献只送读这次确认的附件版本。"
+      : "提前索引只在本机提取可用 PDF 的文字。";
     consentHint.hidden = !(
       (manual.checked && (!settings.manual_cards || changed)) ||
-      (auto?.checked && (!settings.auto || changed))
+      wantsAI()
     );
     consentHint.textContent =
       "向所选模型发送正文和补充材料的脱敏选段及临时编号，每份上限 " +
@@ -2160,7 +2475,10 @@ function settingsPage(panel, status, first) {
       (manual.checked ? "需要辨认附件时另读首页，计入上限。" : "");
   }
   manual.onchange = updateConsent;
-  if (auto) auto.onchange = updateConsent;
+  existing.onchange = incoming.onchange = () => {
+    edited();
+    updateConsent();
+  };
   for (const key of [miner, ds, compat.key]) key.addEventListener("input", edited);
   let known, loading;
   function refreshKeys() {
@@ -2184,7 +2502,7 @@ function settingsPage(panel, status, first) {
   let last = active;
   function change() {
     if (model.value !== last) {
-      if (auto) auto.checked = false;
+      if (model.value === "local") resetCards();
       manual.checked = false;
     }
     last = model.value;
@@ -2223,9 +2541,12 @@ function settingsPage(panel, status, first) {
       const customReader = model.value === "compatible";
       const target = customReader ? compat.config() : defaultTarget;
       const budget = view.settings.max_chars;
-      const background = reader && !!auto?.checked;
+      const background = wantsAI();
+      if (background && !reader) throw Error("提前生成 AI 卡片需要选择阅读模型。");
       const manual_cards = reader && manual.checked;
-      const confirm = background && (!view.settings.auto || !sameTarget(target, view.settings.target));
+      const changedTarget = !sameTarget(target, settings.target);
+      const confirm = incoming.value === "cards" && (settings.incoming !== "cards" || changedTarget);
+      const bulk = existing.value === "cards" && (settings.existing !== "cards" || changedTarget);
       const inputs = [];
       if (selectedParser === "mineru") inputs.push(["mineru", miner, "MinerU"]);
       if (reader)
@@ -2264,10 +2585,40 @@ function settingsPage(panel, status, first) {
         control.focus();
         return;
       }
+      // Changing a policy must not turn a paper already on the shelf into a
+      // future addition. Snapshot parent and attachment keys before consent.
+      let files, baseline;
+      if (!first && (bulk || confirm || existing.value !== settings.existing || incoming.value !== settings.incoming)) {
+        const ids = await Zotero.Items.getAll(Zotero.Libraries.userLibraryID, false, true, true);
+        baseline = ids.map((id) => (typeof id === "object" ? id : Zotero.Items.getLibraryAndKeyFromID(id)).key);
+        if (revision !== attempt) return;
+      }
+      const scope = "向 " + destination(target) + " 发送脱敏选段和临时编号，每份最多 " +
+        chars(budget) + " 字符。费用取决于模型和实际用量，无法准确估算。不会自动上传整份 PDF。";
+      if (bulk) {
+        status.textContent = "正在核对本机附件与已有卡片…";
+        const count = await census(true);
+        files = count.localKeys;
+        const estimate = first ? { skip: 0, calls: count.files }
+          : JSON.parse(await command("estimate", { files }));
+        if (revision !== attempt) return;
+        status.textContent = "";
+        if (!panel.ownerGlobal.confirm(
+          "为已有文献生成 AI 卡片？\n\n" +
+          "共 " + count.total + " 篇，" + count.readable + " 篇有本机 PDF，预计可跳过已有卡片 " +
+          estimate.skip + " 篇。正文和补充材料分别计，预计最多调用 " + estimate.calls +
+          " 次。扫描件或附件不明确时可能无法建卡。\n\n" + scope
+        )) return;
+      }
+      if (confirm && !panel.ownerGlobal.confirm(
+        "以后每次新收藏文献，都自动生成 AI 卡片？\n\n" + scope +
+        " 每份明确的正文或补充材料通常调用一次，持续生效，直到你更改设置。"
+      )) return;
       for (const { name, control, value } of values) {
         if (!value) continue;
         status.textContent = "正在保存密钥…";
         await saveKey(name, value, target);
+        if (revision !== attempt) return;
         control.value = "";
         known = { ...known, [name]: true };
         control.placeholder = "已保存 · 留空沿用，填写可替换";
@@ -2276,6 +2627,7 @@ function settingsPage(panel, status, first) {
         status.textContent = "正在启动本机组件…";
         await begin();
         if (PC.error || !PC.enabled) throw Error(PC.error || "请重试。");
+        if (revision !== attempt) return;
       }
       status.textContent = "正在保存设置…";
       const message = await command("settings", {
@@ -2285,13 +2637,17 @@ function settingsPage(panel, status, first) {
           reader,
           target,
           manual_cards,
-          auto: background,
+          existing: existing.value,
+          incoming: incoming.value,
           max_chars: budget,
         },
         confirm_auto: confirm,
+        confirm_existing: bulk,
+        files,
+        baseline,
       });
       if (panel.isConnected)
-        paintPreferences("reading", first ? "已启用。选中论文后，点条目右侧的纸鸦图标。" : message);
+        paintPreferences("reading", first ? "已启用。题录边整理边可查，进度见「本地目录」。" : message);
     },
     first ? "start" : "save",
     true,

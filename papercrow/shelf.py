@@ -1,4 +1,4 @@
-"""Zotero publishes personal PDF membership. A single writer consumes durable changes."""
+"""Zotero publishes the personal catalog. A single worker processes approved reading jobs."""
 
 import asyncio
 import json
@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import attachment_roles, cards
 from .evidence import Document
-from .index import update_one
+from .index import sync_metadata, update_one
 from .nest import fingerprint
 from .reader import compact, coverage
 from .source import Problem, Zotero, check_item, classify
@@ -53,8 +53,12 @@ class Catalog(Zotero):
                 path = None
             files.append(replace(item, pdf=path, state="pending" if path else "pdf_unavailable"))
         files = attachment_roles.local(files, p.get("doi"))
-        candidates = [n for n, f in enumerate(files) if f.role in ("main", "candidate")]
-        if len(candidates) == 1 and files[candidates[0]].role == "candidate":
+        candidates = [n for n, f in enumerate(files) if f.pdf and f.role in ("main", "candidate")]
+        if (
+            len(candidates) == 1
+            and files[candidates[0]].role == "candidate"
+            and files[candidates[0]].why != attachment_roles.CONFLICT
+        ):
             idx = candidates[0]
             files[idx] = replace(files[idx], role="main", why="唯一候选，暂作正文，未确认前不自动外发")
         return attachment_roles.apply(files, self.role_path(parent))
@@ -65,8 +69,8 @@ class Catalog(Zotero):
         result = {}
         for file in self.folder.glob("????????.json"):
             p = self.record(file.stem)
-            if p.get("files") and not p.get("deleted"):
-                result[file.stem] = dict(p, files=self.fetch(library, file.stem))
+            if not p.get("deleted"):
+                result[file.stem] = dict(p, files=[classify(f) for f in p["files"]])
         return result
 
     def parents(self, library, collection):
@@ -156,6 +160,7 @@ class Shelf:
         with closing(nest.connect()) as db, db:
             db.executescript("""
             CREATE TABLE IF NOT EXISTS jobs(parent PRIMARY KEY, revision, state, details);
+            CREATE TABLE IF NOT EXISTS leaf_stamps(parent,key,stamp,PRIMARY KEY(parent,key));
             CREATE TABLE IF NOT EXISTS leaves(parent,key,version,role,payload,PRIMARY KEY(parent,key));
             """)
             db.execute("UPDATE jobs SET state='pending' WHERE state='running'")
@@ -167,18 +172,22 @@ class Shelf:
                                OR instr(details,'"role_unknown"')>0)""")
 
     def enqueue(self, parent, revision, force=False, *, local_on_restart=False):
-        check_item(LIB, parent, None)
+        self.enqueue_many([(parent, revision)], force, local_on_restart=local_on_restart)
+
+    def enqueue_many(self, revisions, force=False, *, local_on_restart=False):
+        details = compact(dict(local_recheck=True)) if local_on_restart else "{}"
+
+        def rows():
+            for parent, revision in revisions:
+                check_item(LIB, parent, None)
+                yield parent, str(revision), details, force
+
         with closing(self.nest.connect()) as db, db:
-            db.execute(
+            db.executemany(
                 """INSERT INTO jobs VALUES(?,?,'pending',?) ON CONFLICT(parent)
                 DO UPDATE SET revision=excluded.revision,state='pending',details=excluded.details
                 WHERE jobs.revision!=excluded.revision OR ?""",
-                (
-                    parent,
-                    revision,
-                    compact(dict(local_recheck=True)) if local_on_restart else "{}",
-                    force,
-                ),
+                rows(),
             )
 
     def next(self, selected):
@@ -208,12 +217,23 @@ class Shelf:
                 (parent,),
             ).rowcount
 
-    def run(self, parent, reader=None, *, confirmed=None, upload=None, identify=None, retry_si=None):
+    def run(
+        self,
+        parent,
+        reader=None,
+        *,
+        confirmed=None,
+        upload=None,
+        identify=None,
+        retry_si=None,
+        expected=None,
+    ):
         nest = self.nest
         with closing(nest.connect()) as db, db:
             row = db.execute(
-                "UPDATE jobs SET state='running' WHERE parent=? AND state='pending' RETURNING revision,details",
-                (parent,),
+                """UPDATE jobs SET state='running' WHERE parent=? AND state='pending'
+                AND (? IS NULL OR (revision=? AND details=?)) RETURNING revision,details""",
+                (parent, expected and expected[0], *(expected or (None, None))),
             ).fetchone()
         if not row:
             return
@@ -253,7 +273,7 @@ class Shelf:
         nest = self.nest
         data = nest.source.record(parent)
         if data.get("deleted") or not data["files"]:
-            update_one(nest, parent, None)
+            sync_metadata(nest, {parent: data})
             return dict(state="empty")
         items = nest.members(LIB, parent)
         if retry_si is not None and (
@@ -287,7 +307,7 @@ class Shelf:
             except Problem:
                 pass
             else:
-                update_one(nest, parent, dict(data, files=items))
+                update_one(nest, parent, dict(data, files=items, membership=data["files"]))
                 return dict(state="ready", legacy=True)
         stats, parts, errors, failures = {}, {}, {}, {}
         leaves = []
@@ -329,6 +349,13 @@ class Shelf:
                     and not any(a.role == "candidate" for a in items)
                     and sum(a.role == "main" for a in items) == 1
                 )
+                if auto:
+                    scope = getattr(reader, "approved_files", None)
+                    if scope is not None:
+                        info = i.pdf.stat()
+                        auto = scope.get(i.key) == [info.st_size, info.st_mtime_ns // 1_000_000]
+                    if auto and (nest.source.record(parent) != data or fingerprint(i) != doc.item.stamp):
+                        raise Problem("evidence_changed")
                 if manual and (
                     confirmed[i.key] != (i.role, doc.item.stamp)
                     or fingerprint(i) != doc.item.stamp
@@ -361,7 +388,7 @@ class Shelf:
                     return dict(state="retry", errors=errors)
                 if upload and i.key in upload:
                     return dict(state="retry", errors=errors, error="mineru_failed")
-        mains = [i.key for i in items if i.role == "main"]
+        mains = [i.key for i in items if i.role == "main" and i.pdf]
         if len(mains) == 1 and mains[0] in parts:
             main = parts[mains[0]]
             card = dict(
@@ -389,10 +416,26 @@ class Shelf:
             sig = nest.signature(LIB, parent, parts)
             with closing(nest.connect()) as db, db:
                 db.executemany("INSERT OR REPLACE INTO leaves VALUES(?,?,?,?,?)", leaves)
+                stamps = {f["key"]: f.get("stamp") for f in data["files"]}
+                db.executemany(
+                    "INSERT OR REPLACE INTO leaf_stamps VALUES(?,?,?)",
+                    ((parent, k, compact(stamps[k])) for k in parts),
+                )
                 db.execute(
                     "INSERT OR REPLACE INTO cards VALUES(?,?,?,?)", (LIB, parent, sig, compact(card))
                 )
         else:
             errors.setdefault("main", "choose_attachments")
-        update_one(nest, parent, dict(data, files=items))
+        if nest.source.record(parent) != data:
+            raise Problem("source_changed_during_sync")
+        update_one(
+            nest,
+            parent,
+            dict(
+                data,
+                files=items,
+                membership=data["files"],
+                card_valid=len(mains) == 1 and mains[0] in parts,
+            ),
+        )
         return dict(state="retry" if errors else "ready", files=stats, errors=errors, failures=failures)
