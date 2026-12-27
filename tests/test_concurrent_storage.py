@@ -8,7 +8,7 @@ from threading import Barrier, Event
 
 import pytest
 
-from papercrow import index, parsers
+from papercrow import forage_search, index, parsers, recall
 from papercrow.nest import Nest
 from papercrow.pairing import save_json
 from papercrow.shelf import LIB, Catalog
@@ -18,6 +18,58 @@ from papercrow.source import Attachment, Problem
 @pytest.fixture
 def nest(tmp_path):
     return Nest(Catalog(tmp_path / "catalog"), dict(root=tmp_path / "nest", parser="embedded"))
+
+
+def test_queued_searches_start_fresh_snapshots_without_blocking_publication(nest, monkeypatch):
+    key = "PARENT01"
+    index.sync_metadata(nest, {key: dict(title="Before", files=[])})
+    waiting = Barrier(3, timeout=10)
+    release = Event()
+
+    class Gate:
+        def __enter__(self):
+            waiting.wait()
+            assert release.wait(10)
+
+        def __exit__(self, *exc):
+            pass
+
+    monkeypatch.setattr(nest, "bibliography_lock", Gate())
+    with ThreadPoolExecutor(3) as pool:
+        direct = pool.submit(recall.recall, nest, "After")
+        local = pool.submit(forage_search.pool, nest, ["After"])
+        try:
+            waiting.wait()
+            updated = {key: dict(title="After", files=[])}
+            pool.submit(index.sync_metadata, nest, updated).result(timeout=5)
+        finally:
+            release.set()
+        assert direct.result()["items"][0]["title"] == "After"
+        assert local.result()[0][0]["title"] == "After"
+
+
+def test_search_releases_gate_before_scoring_and_after_failure(nest, monkeypatch):
+    index.sync_metadata(nest, {"PARENT01": dict(title="Wetlands", files=[])})
+    original = recall.bibliography
+
+    def fail(*args):
+        assert nest.bibliography_lock.locked()
+        raise sqlite3.OperationalError("interrupted")
+
+    monkeypatch.setattr(recall, "bibliography", fail)
+    with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+        recall.recall(nest, "Wetlands")
+    assert not nest.bibliography_lock.locked()
+    monkeypatch.setattr(recall, "bibliography", original)
+    normalize = nest.normalize_metadata
+
+    def score(text):
+        assert not nest.bibliography_lock.locked()
+        return normalize(text)
+
+    monkeypatch.setattr(nest, "normalize_metadata", score)
+    assert recall.recall(nest, "Wetlands")["items"]
+    assert forage_search.pool(nest, ["Wetlands"])[0]
 
 
 def test_concurrent_identical_pdfs_publish_one_object_and_repair_corruption(nest, tmp_path, monkeypatch):

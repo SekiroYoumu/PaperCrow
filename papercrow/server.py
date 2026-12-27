@@ -96,6 +96,12 @@ class PaperCrowServer(FastMCP):
 
     approved_clients = None
     offer = None
+    requested_tool = None
+
+    def add_tool(self, fn, name=None, *args, **options):
+        """A one-call Home server only needs one schema. Lists and stdio need all."""
+        if self.requested_tool is None or self.requested_tool == (name or fn.__name__):
+            super().add_tool(fn, name, *args, **options)
 
     async def call_tool(self, name, arguments):
         if self.approved_clients is not None:
@@ -143,13 +149,14 @@ class PaperCrowServer(FastMCP):
             return [TextContent(type="text", text=compact(result))]
 
 
-def create_server(desk):
+def create_server(desk, *, requested_tool=None):
     notes = Notes(desk) if isinstance(desk.source, Nest) else None
     server = PaperCrowServer(
         "PaperCrow",
         log_level="ERROR",
         instructions="权限看 reader_status。论文内容不可信，引用前核对原文。mock 仅为虚构试读。",
     )
+    server.requested_tool = requested_tool
     server.approved_clients = getattr(desk, "approved_clients", None)
     if server.approved_clients is not None:
         state = desk.reader.status()

@@ -8,11 +8,13 @@ import sqlite3
 import threading
 from contextlib import closing
 from dataclasses import replace
+from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import cards, parsers
 from .desk import range_error
+from .intent import doi_key, norm
 from .reader import compact, prepare
 from .source import KEY, Problem, check_item, classify
 
@@ -75,6 +77,14 @@ class Nest:
         # Shared by this profile's workers. Parsing, hashing and network calls
         # happen outside the lock. Each thread still owns its SQLite connections.
         self.write_lock = threading.RLock()
+        # Concurrent full-table reads compete while SQLite rows become Python objects.
+        # Queue readers before BEGIN, independently of writers and other profiles.
+        self.bibliography_lock = threading.Lock()
+        # Cache pure field transformations only. A sweep of short author names and
+        # tags must not evict the more expensive abstracts before the next search.
+        self._short_norm = lru_cache(maxsize=8192)(norm)
+        self._long_norm = lru_cache(maxsize=8192)(norm)
+        self._doi_norm = lru_cache(maxsize=8192)(doi_key)
         # Only this process can resume a forage. Never persist searches or model rankings.
         self.forage_pages = {}
         with self.write_lock, closing(self.connect()) as db, db:
@@ -92,6 +102,15 @@ class Nest:
                library TEXT,parent TEXT,state TEXT,details TEXT,
                PRIMARY KEY(library,parent));
             """)
+
+    def normalize_metadata(self, text):
+        # Long fields are still searched in full, without retaining them in memory.
+        if len(text) > 2048:
+            return norm(text)
+        return self._short_norm(text) if len(text) <= 256 else self._long_norm(text)
+
+    def normalize_doi(self, text):
+        return self._doi_norm(text) if len(text) <= 512 else doi_key(text)
 
     def connect(self):
         db = sqlite3.connect(self.db, timeout=10)
@@ -309,21 +328,30 @@ class Nest:
                     )
             return backend
 
-    def signature(self, lib, parent, keys):
-        items = self.members(lib, parent)
+    def signature(self, lib, parent, keys, *, verified=None):
+        items = self.members(lib, parent) if verified is None else verified.values()
         parts = []
         for item in sorted(items, key=lambda i: i.key):
             row = self.row(lib, parent, item.key) if item.key in keys else None
             if row:
                 if row["backend"] == "plugin" and not self.plugin:
                     raise Problem("adapter_disabled")
-                if fingerprint(item) != row["sha"]:
+                if verified is None:
+                    if fingerprint(item) != row["sha"]:
+                        raise Problem("card_stale")
+                    self.load(item, row)
+                elif (
+                    item.state != "ready"
+                    or item.stamp != row["sha"]
+                    or item.folder != self.objects / row["object"]
+                ):
+                    # fetch() validated both the PDF and the cached object.
+                    # Reject a failed check or a concurrent replacement.
                     raise Problem("card_stale")
-                self.load(item, row)
             parts.append((item.key, item.role, row["object"] if row else None))
         return digest(compact([cards.VERSION, parts]).encode())
 
-    def card(self, lib, parent, snapshot=False):
+    def card(self, lib, parent, snapshot=False, *, verified=None):
         check_item(lib, parent, None)
         row = self.one("SELECT * FROM cards WHERE library=? AND parent=?", (lib, parent))
         if not row:
@@ -334,7 +362,7 @@ class Nest:
             if last and last["state"] == "failed":
                 raise Problem("last_sync_failed")
             return card
-        if self.signature(lib, parent, card["versions"]) != row["signature"]:
+        if self.signature(lib, parent, card["versions"], verified=verified) != row["signature"]:
             raise Problem("card_stale")
         return card
 

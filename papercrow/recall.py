@@ -4,16 +4,14 @@ import json
 import random
 import re
 import sqlite3
-import unicodedata
 from collections import defaultdict
-from contextlib import closing
+from contextlib import ExitStack, closing
 from html import unescape
 from itertools import islice
-from urllib.parse import unquote
 
 from .desk import range_error
 from .index import card_kind, path_for
-from .intent import concepts, matches, norm, relevance, terms
+from .intent import concepts, doi_key, matches, norm, relevance, terms
 from .lexicon import ANGLES, CONCEPTS
 from .locate import action_score, sentences
 from .reader import compact
@@ -50,19 +48,6 @@ def rotation(papers, seed):
         order = keep
 
 
-def doi_key(text):
-    """Normalize a DOI or resolver URL without dropping balanced suffix parentheses."""
-    value = unicodedata.normalize("NFKC", text).strip()
-    value = re.sub(r"(?i)^doi\s*:\s*", "", value)
-    url = re.match(r"(?i)^(?:https?://)?(?:dx\.)?doi\.org/", value)
-    if url:
-        value = re.split(r"[?#]", value[url.end() :], maxsplit=1)[0]
-    value = unquote(value).casefold().rstrip(".,;。")
-    while value.endswith(")") and value.count(")") > value.count("("):
-        value = value[:-1]
-    return value if re.fullmatch(r"10\.\d{4,9}/\S+", value) else ""
-
-
 def plain_title(text):
     return unescape(re.sub(r"(?i)</?(?:sub|sup|i|b|em|strong)>", "", text))
 
@@ -71,18 +56,25 @@ def title_key(text):
     return norm(plain_title(text))
 
 
-def bibliography(db, nest, library, weights):
+def bibliography(db, nest, library, weights, keys=None):
     """One snapshot row per parent. Older snapshots may lack some metadata tables."""
-    papers = {p["parent"]: dict(p) for p in db.execute("SELECT * FROM papers ORDER BY parent")}
+    hints = defaultdict(list)
+    if keys is not None and not keys:
+        return {}, hints
+    params = keys or ()
+    match = "parent IN (" + ",".join("?" * len(params)) + ")" if params else ""
+    where = " WHERE " + match if match else ""
+    rows = db.execute("SELECT * FROM papers" + where + " ORDER BY parent", params)
+    papers = {p["parent"]: dict(p) for p in rows}
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master")}
     for table in ("metadata", "shelf_info", "publications"):
         if table in tables:
-            for row in db.execute(f"SELECT * FROM {table}"):
+            for row in db.execute(f"SELECT * FROM {table}" + where, params):
                 if row["parent"] in papers:
                     papers[row["parent"]].update(row)
-    hints = defaultdict(list)
     with closing(nest.connect()) as cards:
-        for key, raw in cards.execute("SELECT parent,payload FROM cards WHERE library=?", (library,)):
+        sql = "SELECT parent,payload FROM cards WHERE library=?" + (" AND " + match if match else "")
+        for key, raw in cards.execute(sql, (library, *params)):
             if key not in papers or not papers[key]["card"]:
                 continue
             card = json.loads(raw)
@@ -97,7 +89,7 @@ def bibliography(db, nest, library, weights):
     return papers, hints
 
 
-def metadata_hits(papers, query, weights, hints):
+def metadata_hits(papers, query, weights, hints, normalize=norm):
     """Search every bibliography record independently of the full-text candidate window."""
     doi = doi_key(query)
     phrase = title_key(query)
@@ -106,7 +98,7 @@ def metadata_hits(papers, query, weights, hints):
             if doi_key(p.get("doi") or "") == doi:
                 yield float("inf"), key, None, "doi", "", ""
             continue
-        title = title_key(p["title"])
+        title = normalize(plain_title(p["title"]))
         if phrase and title == phrase:
             yield float("inf"), key, None, "title", "", ""
             continue
@@ -115,10 +107,10 @@ def metadata_hits(papers, query, weights, hints):
             raw = p.get(name)
             if not raw or raw == "[]":
                 continue
-            value = norm(raw)
+            value = normalize(raw)
             points = relevance(value, weights)
             # Short names such as Li and Wu are omitted by the default term tokenizer.
-            if not points and len(phrase) >= 2 and matches(phrase, value):
+            if not points and len(phrase) >= 2 and phrase in value and matches(phrase, value):
                 points = 10
             if points:
                 hints[key].append(name)
@@ -131,23 +123,51 @@ def metadata_hits(papers, query, weights, hints):
             yield 0, key, None, "metadata_only", "", ""
 
 
-def lookup(db, weights, role_filter, query, hints, coverage, *, passage=False):
+def text_words(weights):
     # Quote every term. No user-supplied FTS expression, column selector or SQL.
-    words = [
+    return [
         w
         for w in sorted(weights, key=lambda x: (-weights[x], x))
         if re.fullmatch(r"[a-z0-9 ]+|[\u4e00-\u9fff]{2,}", w)
-    ]
+    ][:48]
+
+
+def exact_keys(db, nest, query, detail, doi, weights):
+    """Narrow only unambiguous recall paths. None keeps the full bibliography."""
+    key = query.strip()
+    if detail != "preview" and db.execute("SELECT 1 FROM papers WHERE parent=?", (key,)).fetchone():
+        return [key]
+    if not doi or not db.execute("SELECT 1 FROM sqlite_master WHERE name='metadata'").fetchone():
+        return None
+    # Other papers can cite this DOI. Preserve their evidence, hints and ranking.
+    words = text_words(weights)
+    if (
+        words
+        and db.execute(
+            "SELECT 1 FROM blocks WHERE blocks MATCH ? AND eid IS NOT NULL LIMIT 1",
+            (" OR ".join('"' + w + '"' for w in words),),
+        ).fetchone()
+    ):
+        return None
+    keys = []
+    for parent, raw in db.execute("SELECT parent,doi FROM metadata"):
+        if raw and nest.normalize_doi(raw) == doi:
+            keys.append(parent)
+            if len(keys) > 128:  # Keep parameter lists small even for duplicate imports.
+                return None
+    return keys
+
+
+def lookup(db, weights, role_filter, query, hints, coverage, *, passage=False):
+    words = text_words(weights)
     if not words:
         return
-    expr = " OR ".join('"' + w + '"' for w in words[:48])
+    expr = " OR ".join('"' + w + '"' for w in words)
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='vocabulary'").fetchone():
         counts = dict(
             db.execute(
-                "SELECT term,doc FROM vocabulary WHERE term IN ("
-                + ",".join("?" * len(words[:48]))
-                + ")",
-                words[:48],
+                "SELECT term,doc FROM vocabulary WHERE term IN (" + ",".join("?" * len(words)) + ")",
+                words,
             )
         )
         weights = {k: v / (1 + counts.get(k, 0) / 2500) for k, v in weights.items()}
@@ -204,17 +224,29 @@ def evidence_type(text):
     return "verify_in_context"
 
 
-def candidates(db, papers, words, role, query, hints, challenge, coverage):
+def candidates(db, papers, words, role, query, hints, challenge, coverage, normalize):
     ranked = []
     if not role and not challenge:
-        ranked.extend(metadata_hits(papers, query, words, hints))
+        ranked.extend(metadata_hits(papers, query, words, hints, normalize))
     ranked.extend(lookup(db, words, role, query, hints, coverage))
     # Parent keys give equal-scoring records a stable order across offset requests.
     yield from sorted(ranked, key=lambda hit: (-hit[0], hit[1], not hit[2]))
 
 
 def search(
-    db, papers, query, associate, weights, role, angles, hints, challenge, coverage, *, preview=True
+    db,
+    papers,
+    query,
+    associate,
+    weights,
+    role,
+    angles,
+    hints,
+    challenge,
+    coverage,
+    *,
+    preview=True,
+    normalize=norm,
 ):
     routes = [("原词与近义词", weights, "核对研究对象与实验条件")]
     if associate and angles:
@@ -230,13 +262,13 @@ def search(
     for i, (name, words, limit) in enumerate(routes):
         sources = hints if not i else defaultdict(list)
         stream = candidates(
-            db, papers, words, role, query if not i else "", sources, challenge, coverage
+            db, papers, words, role, query if not i else "", sources, challenge, coverage, normalize
         )
         streams.append((name, words, limit, stream, sources))
     while streams:
         remaining = []
         for name, words, limit, stream, sources in streams:
-            for _, key, eid, role, place, cue in stream:
+            for _, key, eid, source, place, cue in stream:
                 if key in seen:
                     continue
                 if challenge and seen:
@@ -261,11 +293,13 @@ def search(
                     # Keep the exact ranking without formatting paragraph excerpts for a title list.
                     yield dict(parent=key)
                     break
-                item = dict(parent=key, title=excerpt(papers[key]["title"], words, 92), role=role)
+                item = dict(parent=key, title=excerpt(papers[key]["title"], words, 92))
                 if eid:
-                    item.update(id=eid, at=place[:65], cue=excerpt(cue, words))
-                elif cue:
-                    item["abstract"] = excerpt(cue, words)
+                    item.update(role=source, id=eid, at=place[:65], cue=excerpt(cue, words))
+                else:
+                    item["match"] = source
+                    if cue:
+                        item["abstract"] = excerpt(cue, words)
                 if associate:
                     item.update(
                         via="待核对照" if challenge and len(seen) > 1 else name,
@@ -447,7 +481,6 @@ def recall(
         # A DOI is a single identifier. Its component numbers alone are not matches.
         weights = {norm(doi): 10}
     path = path_for(nest, library)
-    scan = scan_progress(nest, library)
 
     def empty():
         if scan:
@@ -455,32 +488,48 @@ def recall(
             return dict(snapshot_unchecked=None, coverage=coverage, items=[], next=None)
         raise Problem("index_required")
 
-    if not path.is_file():
-        return empty()
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        db.execute("BEGIN")
-        db.row_factory = sqlite3.Row
-        # During the very first transaction, SQLite may exist before its first snapshot.
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='snapshot'").fetchone():
-            return empty()
-        snapshot = db.execute("SELECT created,adapter FROM snapshot").fetchone()
-        if not snapshot:
-            return empty()
-        stamp, adapter = snapshot
-        if adapter and not nest.plugin:
-            raise Problem("adapter_disabled")
-        papers, hints = bibliography(db, nest, library, weights)
-        coverage = dict(
-            metadata=len(papers),
-            fulltext=sum("ready" in json.loads(p["files"]).values() for p in papers.values()),
-        )
+    with ExitStack() as stack:
+        with nest.bibliography_lock:
+            scan = scan_progress(nest, library)
+            if not path.is_file():
+                return empty()
+            db = stack.enter_context(closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)))
+            db.execute("BEGIN")
+            db.row_factory = sqlite3.Row
+            # During the very first transaction, SQLite may exist before its first snapshot.
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='snapshot'").fetchone():
+                return empty()
+            snapshot = db.execute("SELECT created,adapter FROM snapshot").fetchone()
+            if not snapshot:
+                return empty()
+            stamp, adapter = snapshot
+            if adapter and not nest.plugin:
+                raise Problem("adapter_disabled")
+            keys = None
+            if mode == "recall" and not role and library == "users/0" and (doi or detail != "preview"):
+                keys = exact_keys(db, nest, query, detail, doi, weights)
+            papers, hints = bibliography(db, nest, library, weights, keys)
+        if keys is None:
+            coverage = dict(
+                metadata=len(papers),
+                fulltext=sum("ready" in json.loads(p["files"]).values() for p in papers.values()),
+            )
+        else:
+            # Count the whole snapshot, not just the projected rows.
+            total, ready = db.execute("""
+                SELECT COUNT(*), COUNT(CASE WHEN EXISTS (
+                    SELECT 1 FROM json_each(files) WHERE value='ready'
+                ) THEN 1 END) FROM papers""").fetchone()
+            coverage = dict(metadata=total, fulltext=ready)
         if role:
             coverage["role_fulltext"] = db.execute(
                 "SELECT COUNT(DISTINCT parent) FROM blocks WHERE eid IS NOT NULL AND role=?", (role,)
             ).fetchone()[0]
         if scan:
             # Publication may lead the SQLite writer by a batch.
-            coverage["scan"] = dict(scan, complete=scan["complete"] and len(papers) == scan["total"])
+            coverage["scan"] = dict(
+                scan, complete=scan["complete"] and coverage["metadata"] == scan["total"]
+            )
         if mode == "recall" and detail != "preview" and not role and query.strip() in papers:
             # Follow an exact key returned by titles without replaying an earlier ranking.
             rows = iter([dict(parent=query.strip())])
@@ -501,6 +550,7 @@ def recall(
                 challenge,
                 coverage,
                 preview=detail == "preview",
+                normalize=nest.normalize_metadata if library == "users/0" else norm,
             )
         # Search can hit the text candidate cap on any association route. Read one
         # extra parent before sizing the response so we know whether a next page exists.

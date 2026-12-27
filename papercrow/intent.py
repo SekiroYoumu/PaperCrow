@@ -6,6 +6,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from functools import lru_cache
+from urllib.parse import unquote
 
 from .source import Problem
 
@@ -62,6 +63,19 @@ def resolve(intent, question):
     if intent not in POLICIES:
         raise Problem("invalid_intent")
     return intent
+
+
+def doi_key(text):
+    """Normalize a DOI or resolver URL without dropping balanced suffix parentheses."""
+    value = unicodedata.normalize("NFKC", text).strip()
+    value = re.sub(r"(?i)^doi\s*:\s*", "", value)
+    url = re.match(r"(?i)^(?:https?://)?(?:dx\.)?doi\.org/", value)
+    if url:
+        value = re.split(r"[?#]", value[url.end() :], maxsplit=1)[0]
+    value = unquote(value).casefold().rstrip(".,;。")
+    while value.endswith(")") and value.count(")") > value.count("("):
+        value = value[:-1]
+    return value if re.fullmatch(r"10\.\d{4,9}/\S+", value) else ""
 
 
 def norm(text):

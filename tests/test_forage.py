@@ -4,7 +4,9 @@ import asyncio
 import json
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from threading import Barrier
 
 import pytest
 from reportlab.pdfgen.canvas import Canvas
@@ -16,6 +18,7 @@ from papercrow.forage_search import (
     add_comparisons,
     anchors,
     combine,
+    figure_hits,
     narrow_hits,
     pool,
     prompt_row,
@@ -309,6 +312,24 @@ def test_keyword_alone_is_not_a_recommendation(shelf, monkeypatch):
     assert out["usage"]["calls"] == 1 and out["coverage"]["selection_shown"] == 0
 
 
+def test_caption_term_limit_breaks_ties_before_truncating():
+    query = "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥金木水火土日月星山川河海风雷电雪霜雾云雨天地人上下左右中"
+    weights = search_terms(query)
+    assert len(weights) > 36
+    with closing(sqlite3.connect(":memory:")) as db:
+        figure_index.prepare(db)
+        for i, word in enumerate(sorted(weights)):
+            key = f"P{i:07}"
+            eid = f"u0.{key}.MAIN0001.aaaaaaaaaaaaaaaa.0-2"
+            db.execute(
+                "INSERT INTO figure_index VALUES(?,?,?,?,?,?,?)",
+                (word, key, eid, "main", "Fig 1", word, "[]"),
+            )
+        forward = list(figure_hits(db, weights, {}))
+        backward = list(figure_hits(db, dict(reversed(list(weights.items()))), {}))
+        assert len(forward) == 36 and forward == backward
+
+
 def test_extra_caption_respects_source_role_and_snapshot(shelf):
     path = path_for(shelf.nest, LIB)
     row = dict(parent=OLD, title="Flow", basis="metadata", cue="private abstract")
@@ -499,6 +520,34 @@ def test_condition_in_question_can_recover_observation_even_when_term_is_missing
     support = hit["support"]
     assert support["id"] == eid and "350 cycles" in support["cue"] and support["at"] == "PDF 6"
     assert "4 MPa" in prompt_row(hit)["support"]
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+def test_concurrent_searches_keep_project_hints_private(shelf, monkeypatch, revoke):
+    hit = invoke(shelf, A, "locate", parent=OLD, query="flow")["hits"][0]
+    memo = dict(
+        parent=OLD, confirmed=True, text="一次对照", question="流动条件？", evidence_ids=[hit["id"]]
+    )
+    saved = invoke(shelf, A, "remember", **memo)
+    normalize = shelf.nest.normalize_metadata
+    # Revoke in memory while both requests are scoring, before either can deliver.
+    scoring = Barrier(2, action=(lambda: shelf.grants.pop(A)) if revoke else None, timeout=5)
+
+    def together(text):
+        if text == "Flow":
+            scoring.wait()
+        return normalize(text)
+
+    monkeypatch.setattr(shelf.nest, "normalize_metadata", together)
+    with ThreadPoolExecutor(2) as workers:
+        own = workers.submit(invoke, shelf, A, "recall", query="flow")
+        other = workers.submit(invoke, shelf, B, "forage", question="flow")
+        if revoke:
+            assert own.result() == {"error": "revoked"}
+        else:
+            assert own.result()["items"][0]["keep"]["open_note"]["batch"] == saved["batch"]
+        rows = other.result()["items"]
+        assert rows and all("keep" not in row for row in rows)
 
 
 def test_keep_follows_the_grant_across_sessions_not_the_model_or_ranking(shelf, monkeypatch):

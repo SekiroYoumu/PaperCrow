@@ -4,7 +4,7 @@ import json
 import re
 import sqlite3
 from collections import defaultdict
-from contextlib import closing
+from contextlib import ExitStack, closing
 from itertools import zip_longest
 
 from . import figure_index
@@ -13,7 +13,7 @@ from .intent import concepts, matches, norm, relevance, terms
 from .lexicon import CONCEPTS
 from .locate import sentences
 from .reader import anonymous
-from .recall import TEXT_LIMIT, bibliography, doi_key, excerpt, lookup, metadata_hits
+from .recall import TEXT_LIMIT, bibliography, doi_key, excerpt, lookup, metadata_hits, text_words
 from .source import Problem
 
 LIBRARY = "users/0"
@@ -164,9 +164,9 @@ def local_cards(nest, papers):
                 yield key, [(norm(line), line, line in keywords) for line in card_text(card)]
 
 
-def paper_hits(db, papers, cards, query, weights, coverage, hints):
+def paper_hits(db, papers, cards, query, weights, coverage, hints, normalize):
     titles, others = [], []
-    for score, key, _, field, _, cue in metadata_hits(papers, query, weights, hints):
+    for score, key, _, field, _, cue in metadata_hits(papers, query, weights, hints, normalize):
         if not score:
             continue
         direct = field in ("title", "doi") and (
@@ -211,11 +211,8 @@ def paper_hits(db, papers, cards, query, weights, coverage, hints):
 
 
 def figure_hits(db, weights, coverage):
-    words = [
-        w
-        for w in sorted(weights, key=weights.get, reverse=True)
-        if re.fullmatch(r"[a-z0-9 ]+|[\u4e00-\u9fff]{2,}", w)
-    ][:36]
+    # Break ties before truncating, independently of the process hash seed.
+    words = text_words(weights)[:36]
     if not words:
         return
     expr = " OR ".join(f'"{w}"' for w in words)
@@ -490,13 +487,18 @@ def pool(nest, queries, figures=False, open_keys=()):
     coverage = {}
     if figures and not figure_index.backfill(nest, path):
         coverage["figure_refresh"] = "retry"
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
-        db.row_factory = sqlite3.Row
-        db.execute("BEGIN")
-        stamp = db.execute("SELECT created,adapter FROM snapshot").fetchone()
-        if not stamp or stamp["adapter"] and not nest.plugin:
-            raise Problem("index_required")
-        papers, hints = bibliography(db, nest, LIBRARY, search_terms(queries[0]))
+    weights = search_terms(queries[0])
+    with ExitStack() as stack:
+        with nest.bibliography_lock:
+            db = stack.enter_context(
+                closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2))
+            )
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            stamp = db.execute("SELECT created,adapter FROM snapshot").fetchone()
+            if not stamp or stamp["adapter"] and not nest.plugin:
+                raise Problem("index_required")
+            papers, hints = bibliography(db, nest, LIBRARY, weights)
         coverage.update(
             metadata=len(papers),
             fulltext=sum("ready" in json.loads(p["files"]).values() for p in papers.values()),
@@ -533,7 +535,10 @@ def pool(nest, queries, figures=False, open_keys=()):
                 weights[norm(query)] = 20
                 topics.update(weights)
             sources = hints if query == queries[0] else defaultdict(list)
-            rows = list(unique(paper_hits(db, papers, cards, query, weights, coverage, sources)))
+            hits = paper_hits(
+                db, papers, cards, query, weights, coverage, sources, nest.normalize_metadata
+            )
+            rows = list(unique(hits))
             if coverage.get("captions"):
                 plates = list(figure_hits(db, weights, coverage))
                 rows = [*plates, *rows]

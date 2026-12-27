@@ -247,7 +247,7 @@ class Home:
         save_json(self.root / "grants.json", grants)
         self.grants = grants
 
-    def selected(self, bookmark=None):
+    def selected(self, bookmark=None, *, originals=None):
         current = context(self.root) if bookmark is None else bookmark
         parent = current.get("parent")
         if not parent:
@@ -283,6 +283,8 @@ class Home:
                 ],
             )
         items = self.nest.originals(LIB, parent)
+        if originals is not None:
+            originals.update((item.key, item) for item in items)
         details = json.loads(job[1]) if job else {}
         files = [
             dict(
@@ -311,10 +313,10 @@ class Home:
             failure=details.get("error"),
         )
 
-    def tools(self, uid, bookmark=None, channel=None):
+    def tools(self, uid, bookmark=None, channel=None, *, requested_tool=None):
         grant = self.grants[uid]
         desk = self.desk(uid)
-        server = create_server(desk)
+        server = create_server(desk, requested_tool=requested_tool)
 
         @server.tool(structured_output=False)
         def current(delivered: bool = False) -> str:
@@ -456,12 +458,15 @@ class Home:
             if packet.get("op") == "pulse":
                 return dict(delivery=bookmark)
         self.visits[uid] = int(time.time())
-        server = self.tools(uid, bookmark, channel)
         if packet.get("op") == "list":
+            server = self.tools(uid, bookmark, channel)
             return dict(
                 tools=[t.model_dump(mode="json", exclude_none=True) for t in await server.list_tools()]
             )
         name, args = packet["name"], packet["arguments"]
+        if name != "acquire":
+            # Bind the original grant and delivery before any asynchronous preparation.
+            server = self.tools(uid, bookmark, channel, requested_tool=name)
         if args.get("library", LIB) not in (LIB, "local/0"):
             return dict(error="personal_only")
         evidence_ids = args.get("evidence_ids")
@@ -552,7 +557,7 @@ class Home:
                 Zotero(None, port=context(self.root)["port"]), self.nest.settings, self.nest.plugin
             )
             desk.originals = desk.source.originals
-            server = create_server(desk)
+            server = create_server(desk, requested_tool=name)
         contents = await server.call_tool(name, args)
         if name in ("ask", "ask_many", "propose_note", "remember"):
             self.changed.set()
@@ -1097,21 +1102,22 @@ class Home:
         return "已关联旧书架，请重启 Zotero。旧授权不会导入。"
 
     def panel(self):
-        p = self.selected()
+        # Share checked files only within this rendering, never across selections.
+        originals = {}
+        p = self.selected(originals=originals)
         if not p.get("parent"):
             return p
         parent = p["parent"]
         try:
             if p["job"] == "catalog":
                 raise Problem("card_missing")
-            card = self.nest.card(LIB, parent)
+            card = self.nest.card(LIB, parent, verified=originals)
             if outdated_excerpt(card) and self.shelf.refresh_excerpt(parent):
                 p["job"] = "pending"
             points = [("summary", card["summary"])]
             for kind in ("methods", "findings", "limits"):
                 points.extend((kind, point) for point in card[kind])
             points.extend(("supplement", s["summary"]) for s in card.get("supplements", []))
-            originals = {i.key: i for i in self.nest.originals(LIB, parent)}
             docs = {}
             rows = []
             for kind, point in points:
@@ -1533,9 +1539,13 @@ class Home:
         stale_since = None
         last_touch = 0
         view_path = self.root / "view.json"
+        context_path = self.root / "context.json"
         selection = None
         panel = {}
         while not self.stop.is_set():
+            # Snapshot before reading, so a selection arriving during panel
+            # construction also wakes the next pass.
+            stamp = context_path.stat().st_mtime_ns
             current = context(self.root)
             if current.get("closed") or current.get("session") != self.session:
                 return
@@ -1663,7 +1673,11 @@ class Home:
                 last_touch = time.monotonic()
             last = serial
             if not initial:
-                self.stop.wait(0.8)
+                # Only stat one small file while idle. Keep full scans and
+                # queue accounting on the usual ~800 ms cadence.
+                for _ in range(16):
+                    if self.stop.wait(0.05) or context_path.stat().st_mtime_ns != stamp:
+                        break
 
 
 def main():

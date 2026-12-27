@@ -7,7 +7,7 @@
 
 PaperCrow 让你和科研 Agent 共用一座 Zotero 书架。你和 Agent 留在白板前，纸鸦去书架间翻找，带回几行原文、一张图，偶尔还有一条谁都没想到的线索。
 
-**[下载 PaperCrow 0.9.0 · Windows x64](https://github.com/SekiroYoumu/PaperCrow/releases/download/v0.9.0/PaperCrow-0.9.0-win64.xpi)**　·　[安装图解](START_HERE.md)　·　[设置与授权](docs/options.md)　·　[给 Agent 的一页纸](docs/agent.md)　·　[MCP 用法](USAGE.md)
+**[下载 PaperCrow 0.9.1 · Windows x64](https://github.com/SekiroYoumu/PaperCrow/releases/download/v0.9.1/PaperCrow-0.9.1-win64.xpi)**　·　[安装图解](START_HERE.md)　·　[设置与授权](docs/options.md)　·　[给 Agent 的一页纸](docs/agent.md)　·　[MCP 用法](USAGE.md)
 
 ## 校门口的那棵树
 
@@ -64,7 +64,7 @@ PaperCrow 想接下的，就是这句“我去翻篇文章”。
 
 ### 第一次接入
 
-**v0.9.0 · Windows 64 位 · Zotero 10**　[一页安装说明](START_HERE.md) · [条目侧栏实拍](assets/zotero-release.png)
+**v0.9.1 · Windows 64 位 · Zotero 10**　[一页安装说明](START_HERE.md) · [条目侧栏实拍](assets/zotero-release.png)
 
 1. **装上纸鸦。** 在 Zotero 的插件管理器里从文件安装下载的 `.xpi`。首次弹窗默认在本机提前索引全文，取消勾选即可按需阅读。无需安装 Python 或准备模型密钥。
 2. **接上 Agent。** 在「Zotero 设置 → PaperCrow → Agent 连接」选择客户端、填写项目、确认本地授权。未列出的本机客户端可选「其他 Agent」生成连接提示词。
@@ -105,5 +105,7 @@ PaperCrow 想接下的，就是这句“我去翻篇文章”。
 **纸鸦回来时，我们能不能接着刚才的思路，往前多走一步？**
 
 ## 版本记录
+
+**[v0.9.1](https://github.com/SekiroYoumu/PaperCrow/releases/tag/v0.9.1) · 更快翻到原文**　切换文献时，侧栏更快显示已有摘要。多个 Agent 同时查阅大库时，检索和原文核对也更快。
 
 **[v0.9.0](https://github.com/SekiroYoumu/PaperCrow/releases/tag/v0.9.0) · 觅食与留记**　带着实验条件去找论文，看看哪些方向还缺证据。讨论里值得留住的一句话，经你点头，就能在下次遇见这篇论文时接着聊。

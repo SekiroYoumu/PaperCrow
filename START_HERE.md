@@ -1,10 +1,10 @@
 # 纸鸦 · 从一篇熟悉的论文开始
 
-**Windows 64 位 · Zotero 10 · v0.9.0**　安装包约 32 MB，首次展开请预留 150 MB。个人论文、解析和索引另计。无需安装 Python、下载模型或填写密钥。
+**Windows 64 位 · Zotero 10 · v0.9.1**　安装包约 32 MB，首次展开请预留 150 MB。个人论文、解析和索引另计。无需安装 Python、下载模型或填写密钥。
 
 ## 1　装上纸鸦
 
-[下载 Windows 安装包](https://github.com/SekiroYoumu/PaperCrow/releases/download/v0.9.0/PaperCrow-0.9.0-win64.xpi)。打开 Zotero 的「工具 → 插件」，点齿轮，选择「从文件安装插件」，选中 `PaperCrow-0.9.0-win64.xpi`。不用解压。
+[下载 Windows 安装包](https://github.com/SekiroYoumu/PaperCrow/releases/download/v0.9.1/PaperCrow-0.9.1-win64.xpi)。打开 Zotero 的「工具 → 插件」，点齿轮，选择「从文件安装插件」，选中 `PaperCrow-0.9.1-win64.xpi`。不用解压。
 
 **第一次使用**　Zotero 主窗口会弹出三步引导。只想先试一篇，可以选「暂不连接」和「先用本机」，全程无需密钥。
 

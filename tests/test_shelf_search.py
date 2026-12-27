@@ -28,6 +28,72 @@ def put(nest, key, title, text="", **extra):
     update_one(nest, key, dict(record, files=files))
 
 
+def test_warm_metadata_keeps_word_boundaries_and_follows_edits(nest):
+    key = "EDIT0001"
+    put(nest, key, "Li<sub>3</sub>X", authors=["Wu"], abstract="岸边的鸣禽")
+    put(nest, "EDIT0002", "Other", authors=["Wunder"], abstract="x" * 4096 + " tailword")
+    for _ in range(2):
+        for query in ("Wu", "鸣禽", "Li₃X"):
+            assert [r["parent"] for r in recall(nest, query)["items"]] == [key]
+        assert recall(nest, "tailword")["items"][0]["parent"] == "EDIT0002"
+    put(nest, key, "New title", authors=["Lin"], abstract="Wetlands")
+    for query in ("Wu", "鸣禽", "Li₃X"):
+        assert not recall(nest, query)["items"]
+    assert recall(nest, "Wetlands")["items"][0]["parent"] == key
+    sync_metadata(nest, {key: dict(deleted=True)})
+    assert not recall(nest, "Wetlands")["items"]
+
+
+def test_exact_keys_keep_coverage_aliases_and_fulltext_references(nest, monkeypatch):
+    from papercrow import recall as search
+
+    doi = "10.9999/fog.2"
+    put(nest, "FOG00001", "First", doi="https://doi.org/10.9999/FOG%2E2?x=1")
+    put(nest, "FOG00002", "Second", doi="DOI: 10.9999/Fog.2.")
+    put(nest, "OTHER001", "Independent", "A study of the coast.")
+    scan = dict(done=3, total=3, complete=True)
+    (nest.source.folder.parent / "scan.json").write_text(compact(scan), "utf8")
+    loaded = []
+    original = search.bibliography
+
+    def observe(*args):
+        papers, hints = original(*args)
+        loaded.append(list(papers))
+        return papers, hints
+
+    monkeypatch.setattr(search, "bibliography", observe)
+    first = recall(nest, doi, limit=1)
+    assert loaded[-1] == ["FOG00001", "FOG00002"]
+    assert first["coverage"] == dict(metadata=3, fulltext=1, scan=scan)
+    assert first["items"][0]["parent"] == "FOG00001"
+    assert recall(nest, doi, offset=first["next"])["items"][0]["parent"] == "FOG00002"
+    citation = recall(nest, " FOG00001 ", detail="citation")
+    assert loaded[-1] == ["FOG00001"] and citation["coverage"] == first["coverage"]
+    assert not recall(nest, "10.9999/absent")["items"] and loaded[-1] == []
+    put(nest, "FOG00001", "Changed", doi="10.9999/new")
+    sync_metadata(nest, {"FOG00002": dict(deleted=True)})
+    assert not recall(nest, doi)["items"]
+    put(nest, "OTHER001", "Independent", "Follow-up to DOI 10.9999/fog.2 in this study.")
+    hit = recall(nest, doi)["items"][0]
+    assert hit["parent"] == "OTHER001" and hit["id"]
+    assert recall(nest, "10.9999/new")["items"][0]["parent"] == "FOG00001"
+
+
+def test_preview_separates_metadata_matches_from_attachment_roles(nest):
+    put(nest, "META0001", "Powder flow study", doi="10.9999/meta.1", abstract="A porous medium.")
+    put(nest, "TEXT0001", "Other", "Mixing was carried out at 220 rpm.")
+    for query, kind in [
+        ("Powder flow study", "title"),
+        ("10.9999/meta.1", "doi"),
+        ("porous medium", "metadata_only"),
+    ]:
+        for mode in ("recall", "associate"):
+            hit = recall(nest, query, mode=mode)["items"][0]
+            assert hit["match"] == kind and "role" not in hit and "id" not in hit
+    hit = recall(nest, "220 rpm")["items"][0]
+    assert hit["role"] == "main" and hit["id"] and "match" not in hit
+
+
 def test_known_articles_keep_first_rank_after_reading(nest):
     titles = [
         "Homing in the fog",

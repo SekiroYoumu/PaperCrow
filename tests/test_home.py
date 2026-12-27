@@ -216,6 +216,25 @@ def test_extract_explicitly_labels_table_projection():
     assert "omitted_rows" not in locate(desk, "users/0", P, "Treatment", detail="passage")["hits"][0]
 
 
+def test_call_registers_only_requested_schema_and_rechecks_grant(tmp_path):
+    home = rig(tmp_path)
+    home.grants[A]["write"] = True
+
+    def catalog(uid, name=None):
+        server = home.tools(uid, requested_tool=name)
+        return {tool.name: tool.model_dump() for tool in asyncio.run(server.list_tools())}
+
+    full = catalog(A)
+    assert {"inspect", "current", "remember", "propose_note"} <= full.keys()
+    for name, schema in full.items():
+        assert catalog(A, name) == {name: schema}
+    assert catalog(A, "inspect_item") == {}
+    assert catalog(B, "propose_note") == {}
+    home.replace_grant(A, dict(home.grants[A], write=False))
+    assert catalog(A, "propose_note") == {}
+    assert catalog(A) == catalog(B)
+
+
 def test_unpaired_and_independent_writes():
     with TemporaryDirectory() as tmp:
         home = rig(Path(tmp))
@@ -268,6 +287,44 @@ def test_two_clients_wait_for_one_card_and_share_no_private_bytes():
         ).split()[-3]
         assert invoke(home, B, "open_note", batch=new, number=2)["error"] == "note_not_found"
         assert b"private thought" not in project(home.root, B).read_bytes()
+
+
+def test_panel_checks_pdf_once_per_render_and_rejects_changed_bytes(monkeypatch, tmp_path):
+    from papercrow import nest
+
+    h = rig(tmp_path)
+    h.shelf.run(P)
+    reads = []
+    fingerprint = nest.fingerprint
+
+    def counted(item):
+        reads.append(item.key)
+        return fingerprint(item)
+
+    monkeypatch.setattr(nest, "fingerprint", counted)
+    assert h.panel()["points"][0]["refs"][0]["page"] == 1
+    assert reads == ["MAIN0001"]
+    path = tmp_path / "main.pdf"
+    path.write_bytes(path.read_bytes() + b"\n% changed\n")
+    panel = h.panel()
+    assert panel["card_error"] == "card_stale" and "points" not in panel
+    assert panel["files"][0]["state"] == "evidence_changed"
+
+
+def test_panel_rejects_cache_replaced_during_render(monkeypatch, tmp_path):
+    h = rig(tmp_path)
+    h.shelf.run(P)
+    originals = h.nest.originals
+
+    def replaced(*args):
+        items = originals(*args)
+        with closing(h.nest.connect()) as db, db:
+            db.execute("UPDATE files SET object=? WHERE parent=?", ("0" * 64, P))
+        return items
+
+    monkeypatch.setattr(h.nest, "originals", replaced)
+    panel = h.panel()
+    assert panel["card_error"] == "card_stale" and "points" not in panel
 
 
 def test_one_time_card_update_and_evidence(monkeypatch, tmp_path):

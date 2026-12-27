@@ -543,7 +543,27 @@ async function begin(automatic = false) {
   }
 }
 
-async function tick() {
+// The normal heartbeat also maintains the catalog. On item changes send the
+// selection promptly and briefly check just for its matching worker reply.
+function selectionChanged() {
+  if (stopping || !PC.enabled || PC.starting) return;
+  const session = PC.session;
+  const until = Date.now() + 1500;
+  clearTimeout(PC.selectionTimer);
+  PC.selectionTimer = setTimeout(function follow() {
+    if (stopping || PC.session !== session || !PC.enabled) return;
+    const current = selected();
+    if (
+      PC.selected === JSON.stringify(current) &&
+      view.session === session &&
+      view.panel?.parent === current.parent &&
+      (view.panel?.attachment || "") === (current.attachment || "")
+    ) return;
+    if (Date.now() < until) PC.selectionTimer = setTimeout(follow, 45);
+    tick(true);
+  }, 15);
+}
+async function tick(fast = false) {
   if (stopping || visiting || PC.starting || !PC.enabled) return;
   visiting = true;
   const session = PC.session;
@@ -557,7 +577,7 @@ async function tick() {
       PC.selected = key;
     }
     if (stopping || PC.starting || PC.session !== session) return;
-    syncCatalog(changed && s.parent);
+    if (!fast || changed) syncCatalog(changed && s.parent);
 
     if (!runtime?.isRunning) {
       if (Date.now() - PC.lastLaunch < 1500) return;
@@ -673,11 +693,14 @@ async function startup({ rootURI, version, id }, reason) {
           icon: rootURI + "crow.svg?v=" + version,
           darkIcon: rootURI + "crow-night.svg",
         },
-        onItemChange: ({ item, setEnabled }) =>
-          setEnabled(!!item && item.libraryID === Zotero.Libraries.userLibraryID && !item.isNote()),
+        onItemChange: ({ item, setEnabled }) => {
+          setEnabled(!!item && item.libraryID === Zotero.Libraries.userLibraryID && !item.isNote());
+          selectionChanged();
+        },
         onDestroy: ({ body }) => PC.bodies.delete(body),
         onRender: ({ body, item }) => {
           PC.bodies.set(body, item?.parentItem?.key || item?.key);
+          selectionChanged();
           draw(body);
         },
       });
@@ -894,6 +917,7 @@ async function shutdown() {
   delete Zotero.PaperCrowPreferences;
   PC.pane = null;
   clearInterval(timer);
+  clearTimeout(PC.selectionTimer);
   if (listener) Zotero.Notifier.unregisterObserver(listener);
   if (PC.menuID) Zotero.MenuManager.unregisterMenu(PC.menuID);
   if (sectionID) Zotero.ItemPaneManager.unregisterSection(sectionID);

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "papercrow"
-version = "0.9.0"
+version = "0.9.1"
 description = "Local Zotero evidence, figures and citation tracing for MCP clients"
 readme = "README.md"
 license = {file = "LICENSE"}

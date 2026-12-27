@@ -47,6 +47,8 @@
 | `inspect` | `{"parent":"<parent>"}` | 从 `attachments` 看 `role`、`cache`，取所需附件的 `key`。核对正文、补充材料和译本。 |
 | `figure` | `{"parent":"<parent>","page":1}` | 直接打开 PDF 原页，页码从 1 开始。省略附件时可尝试本机可用的正文副本。复查时带上返回的 `attachment` 和 `version`，锁定同一份文件。 |
 
+从 v0.9.1 起，`recall` 默认预览中，纯题录命中的类型（`title`、`doi`、`metadata_only`）从 `role` 移到 `match`。有原文证据编号 `id` 的命中仍用 `role` 标注正文、补充材料等附件角色。
+
 在 Zotero 插件版中，`coverage.metadata` 是当前可查的题录数，`coverage.fulltext` 是其中至少有一份可查文字的文献数，可能只有 SI。若 `coverage.scan.complete` 为假，连同 `scan.total` 说明建库进度。按角色搜索时另看 `role_fulltext`。出现 `text_block_limit` 表示原文候选块达到上限，可以收窄条件。没有命中时，说明查了多大范围。
 
 浏览题录时传 `{"query":"<检索词>","detail":"titles","limit":30}`。再用 `{"query":"<parent>","detail":"citation"}` 补题名、年份、作者、期刊和 DOI，缺项不猜。长作者表只列前三名并给出总数。默认预览的 `pdf` 表示文件登记与本机可用情况，`local` 只确认文件在场。`readable` 表示已有可查文字。`card_kind` 为空、`excerpt`、`ai` 分别表示无卡、本机摘录和 AI 卡片。题录和命中片段只作线索。
