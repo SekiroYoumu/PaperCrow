@@ -20,6 +20,7 @@ from papercrow.forage_search import (
     pool,
     prompt_row,
     search_terms,
+    title_probes,
     unique,
 )
 from papercrow.home import Home
@@ -249,10 +250,13 @@ def test_short_routes_count_parents_and_keep_the_observation(shelf):
         block(OLD, "Results. " * 60 + "NOESY measured a local change in peak area at 1 ms.", 900)
         block("PARENT02", "We detected no signal at branch junctions99.")
         block("PARENT03", "We measured a NOESY signal.", role="translation")
+        block("PARENT04", "Previous citation. (1052) Smith, J. NOESY measured at 1 ms.")
+        block("PARENT05", "Article title. 47. Zhang, J., Wu, Y. NOESY measured at 2 ms.")
         hits = list(narrow_hits(db, ["NMR NOESY solid", "branch junction location"], {}))
         rows = {row["via"]: row for stream in hits for row in stream}
         assert "NMR" not in rows
         assert rows["NOESY"]["parent"] == OLD
+        assert all(row["parent"] not in ("PARENT04", "PARENT05") for stream in hits for row in stream)
         assert "NOESY measured" in rows["NOESY"]["cue"]
         assert "junctions99" in rows["branch junction"]["cue"]
 
@@ -356,3 +360,221 @@ def test_schema_and_retry_limits(shelf):
     assert invoke(shelf, A, "gallery", parent=OLD, limit=33, thumbnails=False)["retry_with"] == {
         "limit": 32
     }
+
+
+def test_unpicked_local_candidates_are_scoped_and_free(shelf, monkeypatch):
+    h = shelf
+    authorize(h, forage=True)
+    calls = []
+
+    async def complete(self, messages):
+        calls.append(messages)
+        return ('{"queries":["porous"],"figures":true}' if len(calls) == 1 else '{"picks":[]}'), {}
+
+    monkeypatch.setattr("papercrow.model.ChatReader.complete", complete)
+    out = invoke(h, A, "forage", question="porous flow figure")
+    assert not out["items"] and out["other_candidates"]["count"] >= 2
+    assert len(calls) == 2 and not h.grants[A]["delegate"]
+    args = out["other_candidates"]["recall"]
+    assert invoke(h, B, "recall", **args)["error"] == "candidates_expired"
+    assert invoke(h, A, "recall", **args, query="different")["error"] == "conflicting_scope"
+    rows = []
+    req = dict(args, limit=1, budget=300)
+    for _ in range(8):
+        page = invoke(h, A, "recall", **req)
+        assert len(compact(page)) <= req["budget"]
+        rows += page.get("items", [])
+        if "retry_with" not in page:
+            break
+        req.update(page["retry_with"])
+    assert len(rows) == out["other_candidates"]["count"]
+    assert all("model_hint" not in row for row in rows)
+    plate = next(row for row in rows if row["basis"] == "caption")
+    assert plate["version"] and "porous" in invoke(h, A, "read", **plate["read"])["text"]
+    assert len(calls) == 2
+    assert not Home(h.root).nest.forage_pages
+    publish(h, OLD, title="Changed")
+    assert invoke(h, A, "recall", **args)["error"] == "shelf_changed"
+
+
+def test_candidate_page_does_not_repeat_picks_or_refresh_expiry(shelf, monkeypatch):
+    h = shelf
+    desk = h.desk(A)
+    rows = [dict(parent=OLD, title="Flow", basis="text", id="m" + str(i), cue=str(i)) for i in range(10)]
+    out = dict(items=[dict(rows[1], model_hint="hint")], snapshot_unchecked="then")
+    forage.keep_candidates(desk, rows, out)
+    args = out["other_candidates"]["recall"]
+    monkeypatch.setattr(forage, "check_snapshot", lambda *a: None)
+    page = invoke(h, A, "recall", **args, limit=30, budget=12000)
+    assert [r["cue"] for r in page["items"]] == [str(i) for i in range(10) if i != 1]
+    for _ in range(12):
+        forage.keep_candidates(desk, rows, out)
+    assert invoke(h, A, "recall", **args)["error"] == "candidates_expired"
+    token = out["other_candidates"]["recall"]["candidates"]
+    h.nest.forage_pages[token] = (0, *h.nest.forage_pages[token][1:])
+    assert invoke(h, A, "recall", candidates=token)["error"] == "candidates_expired"
+
+
+def test_directions_share_five_terms_and_return_only_the_unresolved_gap(shelf, monkeypatch):
+    h = shelf
+    authorize(h, "always", forage=True)
+    calls = []
+    directions = [
+        dict(focus="粉体流动", terms=["flow", "torque", "powder", "pouring", "rheology"]),
+        dict(focus="低压成型", terms=["low pressure", "compaction", "torque"]),
+    ]
+
+    async def complete(self, messages):
+        calls.append(messages)
+        data = json.loads(messages[-1]["content"])
+        if len(calls) == 1:
+            return compact(dict(directions=directions)), {}
+        assert data["directions"] == ["粉体流动", "低压成型"]
+        gaps = [dict(missing="低压成型", seen="混合时的转速"), dict(missing="两者在同一实验中")]
+        return compact(dict(picks=[dict(n=1, why="流动实验")], gaps=gaps)), {}
+
+    monkeypatch.setattr("papercrow.model.ChatReader.complete", complete)
+    result = invoke(h, A, "forage", question="粉体流动与低压成型")
+    assert result["terms"] == ["flow", "low pressure", "torque", "compaction", "powder"]
+    assert result["gaps"] == ["看到混合时的转速，本次未核到「低压成型」。"] and len(result["items"]) == 1
+    assert result["usage"]["calls"] == len(calls) == 2
+    assert result["usage"]["input_chars"] == sum(len(m["content"]) for c in calls for m in c)
+    assert result["usage"]["input_chars"] <= h.settings["max_chars"]
+
+
+def test_planner_cannot_turn_a_guess_into_a_required_condition():
+    plan = forage.Plan(
+        directions=[
+            dict(focus="dry room", terms=["dew point"]),
+            dict(focus="50% RH", terms=["humidity"]),
+            dict(focus="secret@example.com", terms=["air exposure"]),
+        ]
+    )
+    packet, _ = forage.prepare("dry room secret@example.com", [], forage.PICK, 2000, plan.directions)
+    assert json.loads(packet[-1]["content"])["directions"] == ["dry room"]
+    assert "secret@" not in str(packet)
+    choices = forage.Selection(picks=[], gaps=[dict(missing="50% RH")])
+    assert not choices.unresolved("dry room")
+
+
+def test_distinct_title_matches_survive_a_small_selection_packet():
+    rows = [dict(parent=str(i), title="Thermal stress", basis="metadata") for i in range(80)]
+    rows[-1]["title"] = "Crack evolution under cyclic strain"
+    ordered = title_probes(rows, ["thermal stress", "cyclic strain"])
+    assert rows[-1] in ordered[:8]
+    assert ordered[:5] == rows[:5] and len(ordered) == len(rows)
+
+
+def test_condition_in_question_can_recover_observation_even_when_term_is_missing(shelf):
+    path = path_for(shelf.nest, LIB)
+    with closing(sqlite3.connect(path)) as db, db:
+        for i, (role, place, cue) in enumerate(
+            [
+                (
+                    "main",
+                    "PDF 1",
+                    "We pressed the powder at 300 MPa for 10 min before assembling the cell.",
+                ),
+                (
+                    "main",
+                    "PDF 5",
+                    "For instance, Wang et al. [21] reported 500 cycles at low pressure of 2 MPa.",
+                ),
+                (
+                    "candidate",
+                    "PDF 4",
+                    "Low pressure. We measured 900 cycles at 1 MPa and retained 99% at 3C.",
+                ),
+                (
+                    "main",
+                    "PDF 6",
+                    "Cells retained 90% of their capacity after 350 cycles at 1C under 4 MPa.",
+                ),
+            ]
+        ):
+            eid = f"u0.{OLD}.MAIN0001.aaaaaaaaaaaaaaaa.{i + 100}-2000"
+            db.execute("INSERT INTO blocks VALUES(?,?,?,?,?,?)", (cue, OLD, eid, role, place, cue))
+    rows, _, _ = pool(shelf.nest, ["低压电池", "porous"])
+    hit = next(row for row in rows if row["parent"] == OLD)
+    support = hit["support"]
+    assert support["id"] == eid and "350 cycles" in support["cue"] and support["at"] == "PDF 6"
+    assert "4 MPa" in prompt_row(hit)["support"]
+
+
+def test_keep_follows_the_grant_across_sessions_not_the_model_or_ranking(shelf, monkeypatch):
+    h = shelf
+    authorize(h, "always", forage=True)
+    save_json(h.root / "grants.json", h.grants)
+    save_json(h.root / "settings.json", h.settings)
+    publish(h, "PARENT02", title="Flow of another powder")
+    h.sync_catalog()
+    original = invoke(h, A, "recall", query="flow", budget=6000)
+    assert len(original["items"]) == 2
+    hit = invoke(h, A, "locate", parent=OLD, query="flow")["hits"][0]
+    memo = dict(
+        parent=OLD,
+        question="流动何时受限？",
+        text="改变孔径，观察流速拐点是否随之移动。",
+        evidence_ids=[hit["id"]],
+    )
+    assert invoke(h, A, "remember", **memo)["error"] == "confirmation_required"
+    assert not list((h.root / "projects").glob("*"))
+    saved = invoke(h, A, "remember", confirmed=True, **memo)
+    h = Home(h.root)
+    after = invoke(h, A, "recall", query="flow", budget=6000)
+    hinted = next(row for row in after["items"] if row["parent"] == OLD)
+    keep = hinted.pop("keep")
+    assert after == original
+    assert keep == dict(question=memo["question"], open_note=dict(batch=saved["batch"]))
+    tight = len(compact(original))
+    assert invoke(h, A, "recall", query="flow", budget=tight) == original
+    assert invoke(h, B, "recall", query="flow", budget=6000) == original
+    entry = invoke(h, A, "open_note", **keep["open_note"])
+    assert entry["text"] == memo["text"] and entry["question"] == memo["question"]
+    assert entry["evidence"][0]["id"] == hit["id"] and entry["created"]
+    assert invoke(h, B, "open_note", **keep["open_note"])["error"] == "note_not_found"
+
+    calls = []
+
+    async def complete(self, messages):
+        calls.append(messages)
+        for value in [memo["question"], memo["text"], saved["batch"]]:
+            assert value not in str(messages)
+        if len(calls) == 1:
+            return '{"queries":["porous"]}', {}
+        rows = json.loads(messages[1]["content"])["candidates"]
+        n = next(r["n"] for r in rows if r["title"] == "Flow")
+        return compact(dict(picks=[dict(n=n, why="查流动条件")])), {}
+
+    monkeypatch.setattr("papercrow.model.ChatReader.complete", complete)
+    result = invoke(h, A, "forage", question="Flow")
+    assert len(calls) == 2 and result["items"][0]["keep"] == keep
+    assert memo["text"] not in str(result)
+    assert "keep" not in str(invoke(h, B, "forage", question="Flow")["items"])
+    h.command(dict(action="share", owner=A, target=B, batch=saved["batch"], number=1))
+    h.command(dict(action="forget", owner=A, batch=saved["batch"], number=1))
+    assert invoke(h, A, "recall", query="flow", budget=6000) == original
+    shared = invoke(h, B, "recall", query=OLD, detail="titles")["items"][0]["keep"]
+    assert shared["open_note"] != keep["open_note"]
+    assert invoke(h, B, "open_note", **shared["open_note"])["text"] == memo["text"]
+
+
+def test_show_only_latest_human_keep_once_and_preserve_originals(shelf, monkeypatch):
+    h = shelf
+    hit = invoke(h, A, "locate", parent=OLD, query="flow")["hits"][0]
+    memo = dict(parent=OLD, confirmed=True, text="共同想法", evidence_ids=[hit["id"]])
+    first = invoke(h, A, "remember", **memo, question="旧问题")
+    latest = invoke(h, A, "remember", **memo, question="新问题" * 30)
+    notes = h.notes(A)
+    notes.save([dict(library=LIB, parent=OLD, question="自动短笺", short=dict(n=1), audit={}, note={})])
+    rows = [dict(parent=OLD, basis="metadata", title="Flow", at=str(n)) for n in range(2)]
+    with monkeypatch.context() as m:
+        m.setattr(h.nest, "originals", lambda *a: pytest.fail("preview read a PDF"))
+        page = notes.with_keeps(dict(items=rows))
+        peek = page["items"][0]["keep"]
+        assert peek["open_note"] == {"batch": latest["batch"]}
+        assert len(peek["question"]) == 48 and peek["question"].endswith("…")
+        assert "keep" not in page["items"][1] and all("keep" not in row for row in rows)
+        assert "keep" in invoke(h, A, "forage", question="Flow")["items"][0]
+    h.command(dict(action="forget", owner=A, batch=latest["batch"], number=1))
+    assert notes.with_keeps(dict(items=rows))["items"][0]["keep"]["open_note"]["batch"] == first["batch"]

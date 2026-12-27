@@ -19,6 +19,7 @@ const view = {
   settings: { parser: "embedded", openurl: "", max_chars: 12000, timeout: 60 },
 };
 const paneID = "papercrow-preferences";
+const dismissedPref = "extensions.zotero.papercrow.welcomeDismissed";
 const iconPref = "extensions.zotero.papercrow.icon";
 function brandIcon(tiny = false) {
   return (
@@ -687,7 +688,7 @@ async function startup({ rootURI, version, id }, reason) {
       );
       // The old local-only consent predates the setup form. It does not mean setup finished.
       if (PC.configured) await begin();
-      else show();
+      else if (!Services.prefs.getBoolPref(dismissedPref, false)) openWelcome();
     })
     .catch((error) => {
       report(error);
@@ -882,11 +883,14 @@ function onMainWindowLoad({ window: w }) {
   d.getElementById("menu_ToolsPopup").append(m);
 }
 function onMainWindowUnload({ window: w }) {
+  if (PC?.welcome?.ownerGlobal === w) PC.welcome = null;
   w.document.getElementById("pc-menu")?.remove();
   w.document.getElementById("pc-card-style")?.remove();
 }
 async function shutdown() {
   stopping = true;
+  PC.welcome?.remove();
+  PC.welcome = null;
   delete Zotero.PaperCrowPreferences;
   PC.pane = null;
   clearInterval(timer);
@@ -1167,8 +1171,9 @@ function draw(body) {
   el(row, "strong", !p.model ? "文献卡片" : local ? "本机摘录" : "AI 总结", "font-size:1.08em;flex:1;");
   const w = body.ownerGlobal;
   if (!PC.enabled || PC.error) {
-    small(box, PC.error || "先设置解析方式。仅在本机查阅无需密钥。", PC.error ? "danger" : "");
-    button(box, "插件设置", show, "manage");
+    small(box, PC.error || "先接好书架，仅在本机查阅无需密钥。", PC.error ? "danger" : "");
+    if (PC.configured) button(box, "插件设置", show, "manage");
+    else button(box, "打开首次设置", openWelcome, "manage");
     return;
   }
   if (!p.parent || p.parent !== PC.bodies.get(body) || p.parent !== selected().parent) {
@@ -1671,9 +1676,9 @@ async function credentialPipe(service, payload) {
   }).catch(() => {
     throw Error("密钥组件未启动，请重启 Zotero 再试。");
   });
-  const timeout = setTimeout(() => proc.kill(), service === "compatible-test" ? 38000 : 8000);
+  const timeout = setTimeout(() => proc.kill(), service.endsWith("-test") ? 38000 : 8000);
   try {
-    await proc.stdin.write(payload);
+    if (payload) await proc.stdin.write(payload);
     await proc.stdin.close();
     return (await proc.wait()).exitCode;
   } catch {
@@ -1749,6 +1754,54 @@ function keyField(p, title, service) {
   value.placeholder = "粘贴 API Key";
   return value;
 }
+function serviceKey(parent, service) {
+  const deepseek = service === "deepseek";
+  const title = deepseek ? "DeepSeek" : "MinerU";
+  const key = keyField(parent, title, service);
+  const row = el(key.parentElement, "div", "", "", service + "-actions");
+  row.className = "pc-key-actions";
+  const link = el(row, "a", "申请密钥 ↗", "", service + "-link");
+  link.href = deepseek ? "https://platform.deepseek.com/api_keys" : "https://mineru.net/apiManage/token";
+  link.onclick = (event) => {
+    event.preventDefault();
+    Zotero.launchURL(link.href);
+  };
+  const feedback = small(row, "");
+  feedback.setAttribute("role", "status");
+  let revision = 0;
+  function reset() {
+    revision++;
+    feedback.textContent = "";
+    delete feedback.dataset.tone;
+  }
+  key.addEventListener("input", reset);
+  key.clearTest = reset;
+  const test = button(row, "测试连接", async () => {
+    reset();
+    const attempt = revision;
+    feedback.textContent = "正在检查…";
+    let code;
+    try {
+      const value = key.value.trim();
+      code = /^[!-~]{0,1024}$/.test(value) ? await credentialPipe(service + "-test", value) : 4;
+    } catch {
+      code = 10;
+    }
+    if (attempt !== revision || !row.isConnected) return;
+    feedback.textContent = {
+      0: deepseek ? "已读取模型列表，未调用模型。" : "接口已响应，未试传文件或检查额度。",
+      4: "请只粘贴密钥，去掉空格和换行。",
+      5: "请先填写密钥。",
+      6: "密钥无效或已过期，请重新申请。",
+      7: "请求过多，请稍后再试。",
+      8: "连接超时，请检查网络。",
+    }[code] || "未能确认连接，请检查网络或稍后重试。";
+    if (code !== 0) feedback.dataset.tone = "danger";
+  }, service + "-test");
+  test.title = deepseek ? "仅向 DeepSeek 查询模型列表。" : "只向 MinerU 查询随机任务号，不上传文件。";
+  row.insertBefore(test, feedback);
+  return key;
+}
 function show() {
   Zotero.Utilities.Internal.openPreferences(paneID);
 }
@@ -1763,10 +1816,7 @@ function mount(panel) {
   );
   paintPreferences();
 }
-function paintPreferences(tab = "reading", message = "") {
-  const panel = PC?.pane;
-  if (!panel?.isConnected || stopping) return;
-  const first = !PC.enabled && !PC.configured;
+function settingsHeader(panel, message = "") {
   panel.replaceChildren();
   const nav = el(panel, "div", "", "", "tabs");
   const badge = el(nav, "img", "", "", "badge");
@@ -1774,13 +1824,19 @@ function paintPreferences(tab = "reading", message = "") {
   badge.alt = "PaperCrow";
   const status = el(panel, "div", message, "", "status");
   status.setAttribute("role", "status");
-  panel.dataset.state = PC.error
-    ? "error"
-    : first
-      ? "first"
-      : view.session !== PC.session
-        ? "waiting"
-        : "ready";
+  return { nav, status };
+}
+function paintPreferences(tab = "reading", message = "") {
+  const panel = PC?.pane;
+  if (!panel?.isConnected || stopping) return;
+  const { nav, status } = settingsHeader(panel, message);
+  if (!PC.configured) {
+    panel.dataset.state = PC.error ? "error" : "inactive";
+    status.textContent = PC.error || "接好书架后，可以在这里调整阅读方式和 Agent 连接。";
+    button(nav, "打开首次设置", openWelcome, "welcome-open");
+    return;
+  }
+  panel.dataset.state = PC.error ? "error" : view.session !== PC.session ? "waiting" : "ready";
   if (PC.error) {
     status.dataset.tone = "danger";
     status.textContent = PC.error;
@@ -1794,11 +1850,6 @@ function paintPreferences(tab = "reading", message = "") {
       "restart",
       true,
     );
-    return;
-  }
-  if (first) {
-    el(nav, "strong", "设置纸鸦");
-    settingsPage(panel, status, true);
     return;
   }
   if (view.session !== PC.session) {
@@ -1832,7 +1883,7 @@ function paintPreferences(tab = "reading", message = "") {
     const section = el(panel, "div", "", "", "page-" + key);
     pages[key] = { section, control };
   }
-  settingsPage(pages.reading.section, status, false);
+  settingsPage(pages.reading.section, status);
   const loadDirectory = directoryPage(pages.directory.section, status);
   agentPage(pages.agents.section, status);
   advancedPage(pages.advanced.section, status);
@@ -2425,7 +2476,7 @@ function compatibleForm(form, status, settings, resetAuto) {
       feedback.textContent = "正在测试连接…";
       const code = await credentialPipe("compatible-test", payload);
       const messages = {
-        0: "接口和 JSON 回复正常。点击「" + (PC.enabled ? "保存设置" : "开始使用") + "」后生效。",
+        0: "接口和 JSON 回复正常。点击「保存设置」后生效。",
         4: "请检查接口地址、模型 ID 和密钥格式。",
         5: "此地址尚未保存密钥，请先填写 API Key。",
         6: "服务拒绝访问，请核对 API Key 和模型权限。",
@@ -2451,7 +2502,178 @@ function compatibleForm(form, status, settings, resetAuto) {
 
   return { config, probe, key, clearFeedback };
 }
-function settingsPage(panel, status, first) {
+function openWelcome() {
+  if (stopping || PC.configured) return;
+  const w = Zotero.getMainWindow();
+  w.focus();
+  if (PC.welcome?.isConnected) return;
+  const dialog = el(w.document.documentElement, "dialog", "", "", "welcome");
+  PC.welcome = dialog;
+  dialog.setAttribute("aria-label", "PaperCrow 首次设置");
+  const link = el(dialog, "link");
+  link.rel = "stylesheet";
+  link.href = PC.uri + "preferences.css?v=" + PC.version;
+  const panel = el(dialog, "div", "", "", "settings");
+  panel.dataset.state = "first";
+  dialog.oncancel = (event) => {
+    if (PC.setupBusy) event.preventDefault();
+  };
+  dialog.onclose = () => {
+    dialog.remove();
+    if (stopping || PC.welcome !== dialog) return;
+    PC.welcome = null;
+    if (!PC.configured) Services.prefs.setBoolPref(dismissedPref, true);
+    if (dialog.returnValue === "agents") {
+      PC.nextTab = "agents";
+      show();
+    }
+    if (PC.pane?.isConnected) paintPreferences();
+  };
+  setupPage(panel);
+  dialog.showModal();
+}
+function setupPage(panel, step = 1) {
+  const { nav, status } = settingsHeader(panel);
+  const heading = el(nav, "strong", ["接好书架", "选配服务", "试读一篇"][step - 1]);
+  heading.tabIndex = -1;
+  heading.setAttribute("autofocus", "");
+  if (step > 1) heading.focus();
+  el(nav, "span", step + " / 3", "margin-inline-start:auto;font-size:12px;");
+  const close = button(nav, "×", () => PC.welcome.close(), "dismiss");
+  close.setAttribute("aria-label", "关闭首次设置");
+  const box = el(panel, "fieldset", "", "", "guide");
+  function advance(next) {
+    if (!panel.isConnected || stopping) return;
+    setupPage(panel, next);
+  }
+  async function run(action) {
+    if (PC.setupBusy) return;
+    PC.setupBusy = close.disabled = box.disabled = true;
+    try {
+      await action();
+    } finally {
+      PC.setupBusy = close.disabled = box.disabled = false;
+    }
+  }
+  if (step === 1) {
+    small(box, "无需密钥就能搜文献、读原文、看图表。");
+    const index = check(box, "index", "在本机提前索引已有和新增 PDF（推荐）", true);
+    small(box, "首次整理会在后台读取 PDF，占用一些时间和磁盘空间。取消勾选后按需读取。");
+    agentPage(box, status, (request) => run(async () => {
+      status.textContent = "正在启动本机书架…";
+      const mode = index.checked ? "index" : "demand";
+      if (!PC.enabled) await begin();
+      if (!PC.enabled || PC.error) throw Error(PC.error || "本机服务未就绪。");
+      await command("settings", {
+        options: { parser: "embedded", reader: false, existing: mode, incoming: mode },
+      });
+      PC.configured = true;
+      if (request) {
+        status.textContent = "正在连接 " + (request.agent || request.client) + "…";
+        await command("pair", request);
+      }
+      advance(2);
+    }));
+    return;
+  }
+  if (step === 2) {
+    small(box, "可单独开启，也可以稍后在「解析与阅读」中设置。密钥保存在 Windows 凭据管理器。");
+    const services = [];
+    let lookup;
+    function savedKeys() {
+      return lookup ||= keyStatus().catch((error) => {
+        lookup = null;
+        throw error;
+      });
+    }
+    function option(name, title, hint) {
+      const section = el(box, "div");
+      const enable = check(section, "enable-" + name, title);
+      small(section, hint);
+      const key = serviceKey(section, name);
+      key.parentElement.hidden = true;
+      services.push({ name, enable, key });
+      enable.onchange = async () => {
+        status.textContent = "";
+        key.parentElement.hidden = !enable.checked;
+        save.hidden = !services.some((s) => s.enable.checked);
+        skip.textContent = save.hidden ? "先用本机" : "跳过";
+        if (!enable.checked) {
+          key.value = "";
+          key.clearTest();
+          return;
+        }
+        try {
+          if ((await savedKeys())[name]) key.placeholder = "已保存 · 留空沿用";
+        } catch (e) {
+          if (enable.checked) status.textContent = e.message;
+        }
+      };
+      return enable;
+    }
+    const ds = option("deepseek", "DeepSeek · AI 卡片、委托阅读和觅食",
+      "授权后按任务发送问题、题录、卡片或原文选段，按用量计费。");
+    const miner = option("mineru", "MinerU · 扫描件、公式和复杂表格",
+      "需要时再确认上传整份 PDF，消耗解析额度。提前索引仍在本机完成。");
+    const actions = el(box, "div", "", "", "guide-actions");
+    const skip = button(actions, "先用本机", () => advance(3), "skip-services");
+    const save = button(actions, "保存并继续", () => run(async () => {
+      const selected = services.filter((s) => s.enable.checked);
+      for (const { name, key } of selected) {
+        const value = key.value.trim();
+        if (value && !/^[!-~]{1,1024}$/.test(value)) throw Error("请只粘贴密钥，去掉空格和换行。");
+        if (!value && !(await savedKeys())[name])
+          throw Error("请填写 " + (name === "deepseek" ? "DeepSeek" : "MinerU") + " 密钥，或取消勾选。");
+      }
+      status.textContent = "正在保存设置…";
+      for (const { name, key } of selected) {
+        if (!key.value.trim()) continue;
+        await saveKey(name, key.value.trim());
+        key.value = "";
+        key.placeholder = "已保存 · 留空沿用";
+        lookup = null;
+      }
+      const { existing, incoming } = view.settings;
+      await command("settings", { options: {
+        parser: miner.checked ? "mineru" : "embedded", reader: ds.checked,
+        target: defaultTarget, existing, incoming,
+      } });
+      advance(3);
+    }), "save-services", true);
+    save.hidden = true;
+    return;
+  }
+  const grant = Object.values(view.grants)[0];
+  if (!grant) {
+    el(box, "strong", "本机书架已启动");
+    small(box, "在 Zotero 选中一篇带 PDF 的论文，点右侧的纸鸦图标，打开第一页。");
+  } else {
+    if (grant.manual) {
+      small(box, "先把接入提示词发给 " + grant.client + "，完成配置后刷新 MCP。");
+      button(box, "复制接入提示词", () => {
+        copyText(promptFor(grant));
+        status.textContent = "已复制接入提示词。";
+      }, "copy-setup");
+    } else small(box, "请重启 " + grant.client + " 或刷新 MCP，保持 Zotero 打开。");
+    function example(text, id) {
+      const line = el(box, "div", "", "display:flex;align-items:center;gap:12px;margin:14px 0;");
+      el(line, "div", text, "flex:1;");
+      button(line, "复制", () => {
+        copyText(text);
+        status.textContent = "已复制，替换成自己的题名或问题后发给 Agent。";
+      }, id);
+    }
+    example("请用 PaperCrow 找到《论文题名》，打开 PDF 第一页给我看。", "try-read");
+    example("请用 PaperCrow 觅食，帮我找找有没有人研究过……", "try-forage");
+    small(box, "当前仅允许本地查阅。" + (view.settings.reader
+      ? "想让模型参与觅食，可在「Agent 连接」中打开「管理」，选择「允许下一次」。"
+      : "以后可以在「解析与阅读」中添加阅读模型。"));
+  }
+  const actions = el(box, "div", "", "", "guide-actions");
+  if (!grant) button(actions, "连接 Agent", () => PC.welcome.close("agents"), "connect");
+  button(actions, "完成", () => PC.welcome.close(), "finish", true);
+}
+function settingsPage(panel, status) {
   const settings = view.settings;
   let revision = 0;
   function edited() {
@@ -2459,10 +2681,9 @@ function settingsPage(panel, status, first) {
     status.textContent = "";
     delete status.dataset.tone;
   }
-  if (first) small(panel, "个人文库的题录会在本机建好目录。按需阅读时，查到哪篇，再读哪篇。");
   const levels = [
-    ["demand", "按需阅读（推荐）"],
-    ["index", "提前索引全文"],
+    ["demand", "按需阅读"],
+    ["index", "提前索引全文（推荐）"],
     ["cards", "提前生成 AI 卡片"],
   ];
   const depth = el(panel, "div", "", "display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:12px;");
@@ -2471,7 +2692,7 @@ function settingsPage(panel, status, first) {
   const localHint = small(panel, "");
   // A pre-0.7.1 perpetual grant is narrower. Leave it alone unless the user
   // explicitly opts in, independently of a one-off refill of existing papers.
-  const extend = !first && settings.incoming === "cards" && !settings.inferred_incoming
+  const extend = settings.incoming === "cards" && !settings.inferred_incoming
     ? check(panel, "extend-incoming", "以后新增也送读唯一正文候选和本机识别的补充材料（保存时确认）")
     : null;
   if (extend) extend.onchange = edited;
@@ -2483,20 +2704,13 @@ function settingsPage(panel, status, first) {
   ]);
   const cloud = el(panel, "div");
   small(cloud, "适合扫描件、公式和复杂表格。");
-  const miner = keyField(cloud, "MinerU", "mineru");
-  const help = small(cloud, "");
+  const miner = serviceKey(cloud, "mineru");
   const upload = check(
     cloud,
     "mineru-upload",
     "始终允许将所选 PDF 全文上传至 MinerU（使用服务额度）",
     !!settings.mineru_upload,
   );
-  const signup = el(help, "a", "申请 MinerU API Key ↗", "", "mineru-link");
-  signup.href = "https://mineru.net/apiManage/token";
-  signup.onclick = (event) => {
-    event.preventDefault();
-    Zotero.launchURL(signup.href);
-  };
   const active = settings.reader ? (settings.target?.custom ? "compatible" : "deepseek-flash") : "local";
   const model = choice(panel, "阅读模型", "model", active, [
     ["local", "仅本机摘录"],
@@ -2504,7 +2718,7 @@ function settingsPage(panel, status, first) {
     ["compatible", "OpenAI 兼容"],
   ]);
   const ai = el(panel, "div");
-  const ds = keyField(ai, "DeepSeek", "deepseek");
+  const ds = serviceKey(ai, "deepseek");
   const custom = el(ai, "div");
   const compat = compatibleForm(custom, status, settings, () => {
     edited();
@@ -2572,13 +2786,16 @@ function settingsPage(panel, status, first) {
     cloud.hidden = parser.value !== "mineru";
     if (cloud.hidden) {
       miner.value = "";
+      miner.clearTest();
       upload.checked = false;
     } else refreshKeys();
     ai.hidden = last === "local";
     ds.parentElement.hidden = last !== "deepseek-flash";
     custom.hidden = last !== "compatible";
-    if (ds.parentElement.hidden) ds.value = "";
-    else refreshKeys();
+    if (ds.parentElement.hidden) {
+      ds.value = "";
+      ds.clearTest();
+    } else refreshKeys();
     if (custom.hidden) {
       compat.key.value = "";
       compat.clearFeedback();
@@ -2657,7 +2874,7 @@ function settingsPage(panel, status, first) {
       // Changing a policy must not turn a paper already on the shelf into a
       // future addition. Snapshot parent and attachment keys before consent.
       let files, baseline;
-      if (!first && (bulk || confirm || existing.value !== settings.existing || incoming.value !== settings.incoming)) {
+      if (bulk || confirm || existing.value !== settings.existing || incoming.value !== settings.incoming) {
         const ids = await Zotero.Items.getAll(Zotero.Libraries.userLibraryID, false, true, true);
         baseline = ids.map((id) => (typeof id === "object" ? id : Zotero.Items.getLibraryAndKeyFromID(id)).key);
         if (revision !== attempt) return;
@@ -2673,8 +2890,7 @@ function settingsPage(panel, status, first) {
         status.textContent = "正在核对本机附件与已有卡片…";
         const count = await census(true);
         files = count.localKeys;
-        const estimate = first ? { skip: 0, calls: count.files }
-          : JSON.parse(await command("estimate", { files }));
+        const estimate = JSON.parse(await command("estimate", { files }));
         if (revision !== attempt || !panel.isConnected) return;
         status.textContent = "";
         if (refill && !estimate.calls) {
@@ -2701,12 +2917,6 @@ function settingsPage(panel, status, first) {
         known = { ...known, [name]: true };
         control.placeholder = "已保存 · 留空沿用，填写可替换";
       }
-      if (first) {
-        status.textContent = "正在启动本机组件…";
-        await begin();
-        if (PC.error || !PC.enabled) throw Error(PC.error || "请重试。");
-        if (revision !== attempt) return;
-      }
       status.textContent = "正在保存设置…";
       const message = await command("settings", {
         options: {
@@ -2726,34 +2936,34 @@ function settingsPage(panel, status, first) {
         baseline,
       });
       if (panel.isConnected)
-        paintPreferences("reading", first ? "已启用。题录边整理边可查，进度见「本地目录」。"
-          : bulk ? message + " 请在「本地目录」查看建卡进度与待处理项。" : message);
+        paintPreferences("reading", bulk ? message + " 请在「本地目录」查看建卡进度与待处理项。" : message);
     } finally {
       save.disabled = false;
       if (fillButton) fillButton.disabled = false;
     }
   }
-  if (!first && settings.existing === "cards") {
+  if (settings.existing === "cards") {
     fillButton = button(row, "补齐 AI 卡片", () => applySettings(true), "fill-cards");
     fillButton.title = "重新核对已有文献，只补缺少或失败的卡片。确认前不会送读。";
   }
   const save = button(
     row,
-    first ? "开始使用" : "保存设置",
+    "保存设置",
     () => applySettings(false),
-    first ? "start" : "save",
+    "save",
     true,
   );
   save.style.cssText += ";padding:4px 18px;min-height:32px;font-size:13px;margin:0;";
 }
-function agentPage(panel, status) {
-  el(panel, "div", "", "", "list");
-  const form = Object.keys(view.grants).length
+function agentPage(panel, status, start = null) {
+  if (!start) el(panel, "div", "", "", "list");
+  const form = !start && Object.keys(view.grants).length
     ? fold(panel, "添加另一个连接", "add-client")
     : el(panel, "div");
   const clients = ["Codex", "Claude Desktop", "Claude Code", "VS Code"];
+  const fields = start ? el(form, "div", "", "", "guide-fields") : form;
   const client = field(
-    form,
+    fields,
     "客户端",
     "client",
     clients.find((c) => !Object.values(view.grants).some((g) => !g.manual && g.client === c)) || "other",
@@ -2806,23 +3016,27 @@ function agentPage(panel, status) {
     direct.hidden = !custom.hidden;
     pair.textContent = custom.hidden ? "授权并接入" : "授权并生成提示词";
   };
-  const project = field(form, "项目名称", "project", "我的项目");
+  const project = field(fields, "项目名称", "project", "我的项目");
   project.maxLength = 60;
   const local = check(form, "local", "允许查阅个人书架、原文、图表、通用卡和本项目短笺");
-  small(form, "同一连接下的对话共用授权和项目短笺。");
-  const delegate = check(form, "delegate", "始终允许 Agent 委托阅读");
-  const notice = small(form, "");
-  notice.hidden = true;
-  delegate.onchange = () => {
-    notice.hidden = !delegate.checked;
-  };
-  const extra = fold(form, "更多权限（可选）", "more");
-  notice.id = "pc-delegation";
-  const online = check(extra, "online", "联网查书目和 DOI，使用学校馆藏暂存全文");
-
-  const write = check(extra, "write", "提交笔记草稿，按明确指示归档指定正文至个人库");
+  small(form, "同一连接下的对话共用授权和项目短笺。客户端可能把查到的材料发给它的模型。");
+  let delegate, online, write;
+  if (!start) {
+    delegate = check(form, "delegate", "始终允许 Agent 委托阅读");
+    const notice = small(form, "");
+    notice.hidden = true;
+    delegate.onchange = () => {
+      notice.hidden = !delegate.checked;
+    };
+    const extra = fold(form, "更多权限（可选）", "more");
+    notice.id = "pc-delegation";
+    online = check(extra, "online", "联网查书目和 DOI，使用学校馆藏暂存全文");
+    write = check(extra, "write", "提交笔记草稿，按明确指示归档指定正文至个人库");
+  }
+  const actions = start ? el(form, "div", "", "", "guide-actions") : form;
+  if (start) button(actions, "暂不连接", () => start(null), "start");
   const pair = button(
-    form,
+    actions,
     "授权并接入",
     async () => {
       const title = project.value.trim();
@@ -2837,12 +3051,13 @@ function agentPage(panel, status) {
         max_chars: view.settings.max_chars,
         project: title,
         local: true,
-        delegate: delegate.checked,
-        delegation: delegate.checked ? "always" : "off",
-        forage: delegate.checked,
-        online: online.checked,
-        write: write.checked,
+        delegate: !!delegate?.checked,
+        delegation: delegate?.checked ? "always" : "off",
+        forage: !!delegate?.checked,
+        online: !!online?.checked,
+        write: !!write?.checked,
       };
+      if (start) return start(request);
       status.textContent = client.value === "other" ? "正在生成本机配置…" : "正在写入并核对客户端配置…";
       const receipt = await command("pair", request);
       if (panel.isConnected) paintPreferences("agents", receipt);
@@ -2851,6 +3066,7 @@ function agentPage(panel, status) {
     true,
   );
   client.onchange();
+  if (start) return;
   pair.style.marginTop = "14px";
   const help = el(panel, "div", "", "margin-top:14px;border-radius:6px;padding:10px 12px;", "help");
   el(help, "div", intro);

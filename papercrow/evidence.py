@@ -20,6 +20,9 @@ BOUNDARY = re.compile(
     r"|!\[[^\]\n]*\]\((?i:data:image/[^;)\s]+;base64,)[^)]*\)"
 )
 MAX_BLOCK = 1800
+# PDF page headings do not mark the bibliography. Require both a numbered entry
+# and surname/initial punctuation so numbered experimental steps remain searchable.
+REFERENCE_ENTRY = re.compile(r"^(?:\(\d+\)|\[\d+\]|\d+\.)\s*[A-ZÀ-Ž][a-zÀ-ž.'-]+,\s*[A-Z]\.")
 EVIDENCE = re.compile(
     r"([ugl])(\d{1,15})\.([A-Z0-9]{8})\.([A-Z0-9]{8})\.([A-Za-z0-9_-]{16})\.(\d{1,9})-(\d{1,9})"
 )

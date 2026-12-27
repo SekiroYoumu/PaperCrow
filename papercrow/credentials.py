@@ -81,6 +81,50 @@ def key_input(service, stream):
     save(service, value.decode("ascii"))
 
 
+def probe_service(service, stream, *, transport=None):
+    """User-triggered read-only check. No paper, upload slot, inference or key write."""
+    import uuid
+
+    import httpx
+
+    if service not in TARGETS:
+        raise ValueError("unknown service")
+    key = stream.read(1025).decode("ascii") or stored(service, strict=True)
+    if not key:
+        return 5
+    if not re.fullmatch(r"[!-~]{1,1024}", key):
+        return 4
+    # MinerU has no documented token-only endpoint. Query a fresh, unassigned
+    # task ID. A task-not-found response confirms reachability, not parse quota.
+    url = (
+        "https://api.deepseek.com/models"
+        if service == "deepseek"
+        else f"https://mineru.net/api/v4/extract/task/{uuid.uuid4()}"
+    )
+    try:
+        with httpx.Client(transport=transport, trust_env=False, timeout=10, follow_redirects=False) as c:
+            response = c.get(url, headers={"Authorization": "Bearer " + key})
+        if response.status_code in (401, 403):
+            return 6
+        if response.status_code == 429:
+            return 7
+        if not response.is_success and not (service == "mineru" and response.status_code == 404):
+            return 10
+        data = response.json()
+        if not isinstance(data, dict):
+            return 10
+        if service == "deepseek":
+            return 0 if data.get("object") == "list" and isinstance(data.get("data"), list) else 10
+        code = str(data.get("code"))
+        if code in ("A0202", "A0211"):
+            return 6
+        return 0 if code == "-60012" else 10
+    except httpx.TimeoutException:
+        return 8
+    except (httpx.HTTPError, ValueError):
+        return 10
+
+
 def compatible_input(action, stream):
     """Receive only through stdin. Return fixed status codes, never provider responses."""
     request = json.loads(stream.read(8193))
@@ -130,6 +174,8 @@ if __name__ == "__main__":
         action = sys.argv[1]
         if action.startswith("compatible-"):
             sys.exit(compatible_input(action, sys.stdin.buffer))
+        if action in ("deepseek-test", "mineru-test"):
+            sys.exit(probe_service(action.removesuffix("-test"), sys.stdin.buffer))
         if action == "probe":
             # A GUI parent does not necessarily have working stdin/stdout handles.
             # 16..19 distinguish valid answers (two presence flags) from launch failures.

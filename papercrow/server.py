@@ -15,7 +15,7 @@ from pydantic import Field, StrictBool, ValidationError
 
 from . import see
 from .credentials import chat_key
-from .desk import Desk
+from .desk import Desk, read_conflicts, read_error
 from .locate import locate as locate_text
 from .model import ChatReader
 from .nest import Folder, Nest
@@ -114,13 +114,24 @@ class PaperCrowServer(FastMCP):
         except ToolError as error:
             if not isinstance(error.__cause__, ValidationError):
                 raise
-            detail = error.__cause__.errors(include_input=False, include_url=False)[0]
+            errors = error.__cause__.errors(include_input=False, include_url=False)
+            detail = errors[0]
             field = str(detail["loc"][0]) if detail["loc"] else "arguments"
             result = dict(
                 status="error", error="invalid_" + field, parameter=field, reason=detail["msg"]
             )
             bounds = detail.get("ctx", {})
-            if (
+            if name == "read":
+                result.update(read_conflicts(arguments) or {})
+                result["invalid"] = list(dict.fromkeys(str(e["loc"][0]) for e in errors if e["loc"]))
+                retry = {}
+                for e in errors:
+                    limits = e.get("ctx", {})
+                    if e["loc"] and ("ge" in limits or "le" in limits):
+                        retry[str(e["loc"][0])] = limits.get("ge", limits.get("le"))
+                if retry and "conflicts" not in result:
+                    result["retry_with"] = retry
+            elif (
                 name == "gallery"
                 and field == "limit"
                 and "le" in bounds
@@ -146,10 +157,15 @@ def create_server(desk):
     readonly = ToolAnnotations(readOnlyHint=True, destructiveHint=False)
     delegated = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True)
 
-    def call(operation, **kwargs):
+    def call(operation, *, keeps=False, **kwargs):
         try:
-            return compact(operation(**kwargs))
+            result = operation(**kwargs)
+            if keeps and notes:
+                result = notes.with_keeps(result, kwargs["budget"])
+            return compact(result)
         except Problem as e:
+            if operation == desk.read:
+                return compact(read_error(str(e), kwargs))
             return compact(dict(status="error", error=str(e)))
         except Exception:
             return compact(dict(status="error", error="source_unavailable"))
@@ -182,8 +198,10 @@ def create_server(desk):
         context: Annotated[int, Field(ge=0, le=2)] = 0,
         evidence_ids: list[str] | None = None,
         budget: Annotated[int, Field(ge=300, le=12000)] | None = None,
+        detail: Literal["text", "evidence"] = "text",
+        offset: Annotated[int, Field(ge=0)] = 0,
     ) -> str:
-        """按 evidence_id、同篇 evidence_ids 或 parent + attachment + at 读原文。context 带前后文，单锚点传 budget 后可用 resume 续读。"""
+        """三选一：evidence_id、同篇 evidence_ids、parent + attachment + at。均可带 context 和 budget。detail=evidence 补查同篇样品、条件和图注，须核对关联。resume 单独调用，retry_with 合并到原请求。"""
         return call(
             desk.read,
             evidence_id=evidence_id,
@@ -194,6 +212,8 @@ def create_server(desk):
             context=context,
             evidence_ids=evidence_ids,
             budget=budget,
+            detail=detail,
+            offset=offset,
         )
 
     @server.tool(annotations=readonly, structured_output=False)
@@ -365,8 +385,7 @@ def create_server(desk):
         def open_note(
             batch: str, number: int = 1, view: Literal["evidence", "detail", "batch"] = "evidence"
         ) -> str:
-            """Reopen local evidence for n=number, with version checks. No new reading.
-            batch shows all short notes. detail adds raw unverified report, coverage, audit and usage."""
+            """按批号回查原文并核对版本。共同留记同时返回当时的问题和原话。batch 看整批，detail 看完整记录与用量。"""
             return call(notes.open, batch=batch, number=number, view=view)
 
         if isinstance(desk.source.source, Zotero):
@@ -451,11 +470,11 @@ def create_server(desk):
 
             @server.tool(annotations=delegated, structured_output=False)
             async def forage(question: Annotated[str, Field(min_length=1, max_length=600)]) -> str:
-                """跨论文找文献或图表。默认查本机。reader_status.forage.allowed 允许时发送问题、候选题名、卡片或原文短摘，最多两次计费。结果是待核线索。"""
+                """跨论文找线索。默认查本机。reader_status.forage.allowed 允许时发送问题、题名、卡片或原文短摘，最多两次计费。gaps 是本次待核条件。用 other_candidates.recall 翻候选，相关留记用 keep.open_note。"""
                 from .forage import forage as explore
 
                 try:
-                    return compact(await explore(desk, question))
+                    return compact(notes.with_keeps(await explore(desk, question)))
                 except Problem as exc:
                     return compact(dict(status="error", error=str(exc)))
 
@@ -482,10 +501,41 @@ def create_server(desk):
                 angles: dict[str, list[str]] | None = None,
                 challenge: bool = False,
                 detail: Literal["preview", "titles", "citation"] = "preview",
+                candidates: Annotated[str, Field(max_length=24)] | None = None,
             ) -> str:
-                """本机查 DOI、题名、卡片线索和原文。detail=titles 紧凑题录，citation 用 query=parent 补引文。mode=associate 联想，discover 无查询浏览。用 next 作 offset。命中需回查。"""
+                """本机查 DOI、题名和原文。detail=titles 紧凑题录，citation 用 query=parent 补引文。mode=associate 联想，discover 浏览。candidates 单独翻 forage 其他候选。用 next 作 offset。留记相关时再用 keep.open_note。"""
+                if candidates is not None:
+                    from .forage import candidate_page
+
+                    if (
+                        query
+                        or library != "users/0"
+                        or mode != "recall"
+                        or seed
+                        or keywords
+                        or role
+                        or angles
+                        or challenge
+                        or detail != "preview"
+                    ):
+                        return compact(
+                            dict(
+                                error="conflicting_scope",
+                                next_step="candidates 仅可搭配 offset、limit、budget。",
+                            )
+                        )
+                    return call(
+                        candidate_page,
+                        keeps=True,
+                        desk=desk,
+                        candidates=candidates,
+                        offset=offset,
+                        limit=limit,
+                        budget=budget,
+                    )
                 return call(
                     recall_text,
+                    keeps=library == "users/0",
                     nest=desk.source,
                     query=query,
                     library=library,

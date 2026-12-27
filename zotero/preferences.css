@@ -1,3 +1,34 @@
+#pc-welcome {
+  box-sizing: border-box;
+  width: min(608px, 95vw);
+  max-height: 94vh;
+  margin: auto;
+  padding: 0;
+  border: none;
+  border-radius: 14px;
+  box-shadow: 0 14px 54px #19112138;
+  font: menu;
+  font-size: 14px;
+}
+#pc-welcome::backdrop {
+  background: rgb(23 19 31 / 30%);
+}
+#pc-welcome #pc-settings {
+  background: var(--pc-paper);
+  padding: 22px 26px;
+  max-width: none;
+}
+/* The step title receives focus for announcement, but isn't an interactive control. */
+#pc-welcome #pc-tabs strong:focus {
+  outline: none;
+}
+#pc-welcome #pc-tabs #pc-dismiss {
+  margin-left: 8px !important;
+  padding: 2px 7px !important;
+  border-radius: 5px;
+  font: 20px/1.2 sans-serif;
+  color: var(--pc-muted);
+}
 #pc-settings {
   max-width: 590px;
 }
@@ -83,8 +114,66 @@
 #pc-status {
   color: var(--pc-ink);
 }
-#pc-settings #pc-mineru-link {
+#pc-guide {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+#pc-guide-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 12px;
+}
+#pc-guide label > span {
+  color: var(--pc-ink);
+  font-weight: 600;
+}
+#pc-guide > div:has(#pc-guide-fields, .pc-key-actions) {
+  border-top: 1px solid var(--pc-line);
+  margin-top: 14px;
+  padding-top: 8px;
+}
+#pc-guide-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-top: 16px;
+}
+#pc-settings .pc-key-actions a {
   color: var(--pc-link);
+}
+#pc-settings .pc-key-actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+#pc-guide div:has(> .pc-key-actions) {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) auto;
+  align-items: center;
+  column-gap: 10px;
+}
+#pc-guide div:has(> .pc-key-actions) > label {
+  position: absolute;
+  clip-path: inset(50%);
+}
+#pc-guide .pc-key-actions {
+  display: contents;
+}
+#pc-guide .pc-key-actions a {
+  grid-column: 2;
+}
+#pc-guide .pc-key-actions button {
+  grid-column: 3;
+}
+#pc-guide .pc-key-actions .pc-hint {
+  grid-column: 1 / -1;
+}
+#pc-settings .pc-key-actions .pc-hint:empty {
+  display: none;
 }
 #pc-provider-fields > div {
   display: grid;

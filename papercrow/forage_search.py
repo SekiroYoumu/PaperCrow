@@ -9,8 +9,9 @@ from itertools import zip_longest
 
 from . import figure_index
 from .index import path_for
-from .intent import matches, norm, relevance, terms
+from .intent import concepts, matches, norm, relevance, terms
 from .lexicon import CONCEPTS
+from .locate import sentences
 from .reader import anonymous
 from .recall import TEXT_LIMIT, bibliography, doi_key, excerpt, lookup, metadata_hits
 from .source import Problem
@@ -21,11 +22,22 @@ FIGURES = re.compile(
 )
 FIG_LIMIT = 400
 SHORT = 20
+# PDF extraction can leave several references in a single block with a page heading.
+BIB_ENTRY = re.compile(
+    r"(?:^|\s)(?:\(\d{1,4}\)|\[\d{1,4}\]|\d{1,4}\.)\s+"
+    r"(?:[A-Z][\w'’-]+,\s+[A-Z]\.|[A-Z]\.\s+[A-Z][\w'’-]+[;,])"
+)
+# Short qualifiers can be the only distinction between two experiments.
+PROBES = (
+    ("低压", "low pressure", "low stack pressure", "低堆压", "低运行压力"),
+    ("零下", "subzero", "below zero", "sub zero"),
+    ("黏弹性", "viscoelasticity", "viscoelastic", "creep", "stress relaxation", "粘弹性"),
+)
 
 
 def search_terms(query):
     """Keep isotope and dimensional labels intact, including two-character labels."""
-    weights = terms(query, CONCEPTS)
+    weights = terms(query, CONCEPTS + PROBES)
     normalized = norm(query)
     labels = re.findall(r"\b\d+[a-z][a-z0-9]*\b", normalized, re.ASCII)
     for label in labels:
@@ -80,9 +92,7 @@ def narrow_hits(db, queries, coverage):
             if i == TEXT_LIMIT:
                 coverage["text_block_limit"] = TEXT_LIMIT
                 break
-            if re.search(r"^(references|bibliography|参考文献)\b", place, re.I) or re.match(
-                r"^\s*(?:\[\d+\]|\d+\.)\s+[A-Z][\w-]+,", raw
-            ):
+            if BIB_ENTRY.search(raw) or re.search(r"^(references|bibliography|参考文献)\b", place, re.I):
                 continue
             match = pattern.search(norm(raw))
             if not match:
@@ -183,7 +193,7 @@ def paper_hits(db, papers, cards, query, weights, coverage, hints):
     for score, key, eid, role, place, cue in lookup(
         db, weights, None, query, hints, coverage, passage=True
     ):
-        if key not in papers or role not in ("main", "supplement", "candidate"):
+        if key not in papers or role not in ("main", "supplement", "candidate") or BIB_ENTRY.search(cue):
             continue
         originals.append((score, passage(key, eid, role, place, excerpt(cue, weights, 270))))
 
@@ -259,6 +269,24 @@ def unique(rows):
     yield from best.values()
 
 
+def title_probes(leads, queries):
+    """Keep strong title matches from each probe visible even in a small model packet."""
+    titles = [set(norm(row["title"]).split()) for row in leads]
+    streams = []
+    for query in queries:
+        words = {w for w in norm(query).split() if len(w) >= 3 and not w.isdigit()}
+        if not words:
+            continue
+        hits = []
+        for i, title in enumerate(titles):
+            overlap = sum(w in title or w + "s" in title for w in words)
+            if overlap >= min(2, len(words)):
+                hits.append((overlap, i))
+        hits.sort(key=lambda pair: -pair[0])
+        streams.append([leads[i] for _, i in hits[:2]])
+    return list(unique([*leads[:5], *interleave(*streams), *leads[5:]]))
+
+
 def combine(routes, focused):
     """Retain the original rank, but decide which passage to show before dropping duplicates."""
     first = {r["parent"]: r for r in routes[0] if r["basis"] == "text"}
@@ -311,6 +339,89 @@ def combine(routes, focused):
             hit = dict(hit, support=extra)
             break
         yield hit
+
+
+OBSERVATION = re.compile(
+    r"\b(?:measur\w+|observ\w+|detect\w+|found|showed|demonstrated|reached|exhibited|obtained|"
+    r"retai\w+|recover\w+|increas\w+|decreas\w+|after|compared|cycles?|versus)\b|"
+    r"测得|观察|检测|高于|低于|达到|保持|恢复|循环",
+    re.I,
+)
+QUANTITY = re.compile(r"\d\s*(?:[%°◦℃μµ]|[a-zA-Z]{1,5}\b|小时|分钟|圈)")
+MEASUREMENT = re.compile(r"\d\s*(?:%|[°◦]\s*C|℃|[kMG]?Pa|cycles?\b|[μnm]?A[h]?\b|[μm]?S\b|圈)")
+BACKGROUND = re.compile(r"\bet al\.|\b(?:for instance|previous work|review)\b|\[\d+[–,\d -]*\]", re.I)
+
+
+def add_observations(db, leads, queries, coverage):
+    """Use one extra bounded FTS pass to find conditions and results in shortlisted papers."""
+    candidates = {r["parent"]: r for r in leads[:90] if r.get("role") != "candidate"}
+    if not candidates:
+        return
+    # Search exact probes, including qualifiers from the original question the planner missed.
+    words = dict.fromkeys(w for group in concepts(queries[0], PROBES) for w in group if w.isascii())
+    words.update(dict.fromkeys(norm(q) for q in queries[1:]))
+    words.update(dict.fromkeys(anchors(queries[1:])))
+    weights = {norm(w): 1 for w in words if re.fullmatch(r"[a-zA-Z0-9 ]{3,60}", w)}
+    # A reported condition may appear only as a measurement with units.
+    if "pressure" in " ".join(weights):
+        weights.update(pressure=1, mpa=1)
+    if not weights:
+        return
+    expr = " OR ".join(f'"{w}"' for w in weights)
+    best = {}
+
+    def quality(cue):
+        value = relevance(norm(cue), weights)
+        if not value:
+            return 0
+        count = min(2, len(QUANTITY.findall(cue)))
+        measured = min(3, len(MEASUREMENT.findall(cue)))
+        return (
+            min(3, value)
+            + count
+            + 2 * measured
+            + 3 * bool(OBSERVATION.search(cue))
+            - 5 * bool(BACKGROUND.search(cue))
+        )
+
+    limit = 4 * TEXT_LIMIT
+    rows = db.execute(
+        f"""SELECT parent,eid,role,place,raw FROM blocks WHERE blocks MATCH ?
+           AND eid IS NOT NULL AND role IN ('main','supplement')
+           AND parent IN ({",".join("?" for _ in candidates)}) ORDER BY rank LIMIT ?""",
+        (expr, *candidates, limit + 1),
+    )
+    for i, (key, eid, role, place, raw) in enumerate(rows):
+        if i == limit:
+            coverage["observation_block_limit"] = limit
+            break
+        if len(raw) < 60 or re.search(r"^(references|bibliography|参考文献)\b", place, re.I):
+            continue
+        if BIB_ENTRY.search(raw):
+            continue
+        # Adjacent sentences often report different cells. Keep the condition and
+        # the outcome in one sentence, still addressable by the original block ID.
+        for text in sentences(" ".join(raw.split())):
+            for start in [*range(0, len(text) - 200, 100), max(0, len(text) - 200)]:
+                window = text[start : start + 200]
+                score = quality(window)
+                if score < 6 or score <= best.get(key, (0,))[0]:
+                    continue
+                cue = ("…" if start else "") + window + ("…" if start + 200 < len(text) else "")
+                best[key] = score, passage(key, eid, role, place, cue)
+    for key, (score, hit) in best.items():
+        row = candidates[key]
+        if score <= max(quality(row.get("cue", "")), quality(row.get("support", {}).get("cue", ""))):
+            continue
+        if hit["id"] == row.get("id") or (
+            row["basis"] == "text" and row.get("via") and norm(row["via"]) in norm(hit["cue"])
+        ):
+            row.pop("at", None)
+            row.update(hit)
+            if row.get("support", {}).get("id") == hit["id"]:
+                row.pop("support")
+        else:
+            row["support"] = {k: hit[k] for k in ("role", "id", "at", "cue") if k in hit}
 
 
 def add_comparisons(db, leads, weights):
@@ -445,7 +556,9 @@ def pool(nest, queries, figures=False, open_keys=()):
         if uncarded:
             leads = list(unique([*leads[:6], *uncarded[:2], *leads[6:]]))
         if topics and not figures:
+            leads = title_probes(leads, queries[1:])
             add_comparisons(db, leads, topics)
+            add_observations(db, leads, queries, coverage)
         coverage["candidates"] = len(leads)
         return leads, coverage, stamp["created"]
 

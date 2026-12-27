@@ -18,7 +18,7 @@ from pydantic import StrictBool
 
 from . import attachment_roles, library, pairing, see
 from .credentials import stored
-from .desk import Desk
+from .desk import Desk, read_conflicts
 from .evidence import Document, unpack
 from .handoff import Handoffs
 from .index import path_for, sync_metadata
@@ -212,7 +212,9 @@ class Home:
             timeout_seconds=min(reader.timeout, 60),
         )
         if not reason and not reader.delegation["forage"]["allowed"]:
-            reader.delegation["forage"]["next_step"] = "原授权不含觅食。可在 Agent 连接 → 管理中核对并重新授权。"
+            reader.delegation["forage"]["next_step"] = (
+                "原授权不含觅食。可在 Agent 连接 → 管理中核对并重新授权。"
+            )
         if not reason and mode in ("once", "always"):
             reader.delegation.update(scope="agent_selected_personal_main_or_SI")
         if reason:
@@ -363,9 +365,8 @@ class Home:
         def remember(
             parent: str, question: str, text: str, evidence_ids: list[str], confirmed: StrictBool = False
         ) -> str:
-            """When the user asks to keep a conclusion or question, save their wording in this project's
-            local history, with 1..6 checked evidence ids. Set confirmed=true only on explicit instruction.
-            Does not write Zotero notes or invoke a model."""
+            """讨论有了新判断、关键对照或想追的问题，收尾时可提议留一句。普通查阅略过。用户明确同意才设 confirmed=true。
+            question 写短题，text 用讨论原话凝练一两句，分清作者观察与我们的想法。附同篇 1–6 个原文编号。仅存本配对。"""
             if not confirmed:
                 return compact(dict(error="confirmation_required"))
             try:
@@ -463,15 +464,22 @@ class Home:
         name, args = packet["name"], packet["arguments"]
         if args.get("library", LIB) not in (LIB, "local/0"):
             return dict(error="personal_only")
+        evidence_ids = args.get("evidence_ids")
+        if evidence_ids is not None and not isinstance(evidence_ids, list):
+            return dict(
+                error="invalid_evidence_ids", next_step="请传同篇证据编号数组，单条可用 evidence_id。"
+            )
         if not grant["online"] and (
             args.get("library") == "local/0"
             or any(
                 isinstance(v, str) and v.startswith("l0.")
-                for v in [args.get("evidence_id"), *(args.get("evidence_ids") or [])]
+                for v in [args.get("evidence_id"), *(evidence_ids or [])]
             )
         ):
             return dict(error="staging_not_authorized")
-        if args.get("library", LIB) == LIB and (name == "locate" or name == "read" and args.get("at")):
+        if args.get("library", LIB) == LIB and (
+            name == "locate" or name == "read" and args.get("at") and not read_conflicts(args)
+        ):
             files = [args["attachment"]] if args.get("attachment") else args.get("attachments")
             pending = await self.prepare_text(args.get("parent"), files)
             if pending:

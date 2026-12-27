@@ -75,6 +75,8 @@ class Nest:
         # Shared by this profile's workers. Parsing, hashing and network calls
         # happen outside the lock. Each thread still owns its SQLite connections.
         self.write_lock = threading.RLock()
+        # Only this process can resume a forage. Never persist searches or model rankings.
+        self.forage_pages = {}
         with self.write_lock, closing(self.connect()) as db, db:
             db.executescript("""
             CREATE TABLE IF NOT EXISTS files(

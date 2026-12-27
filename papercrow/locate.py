@@ -3,7 +3,7 @@
 import re
 
 from .desk import range_error
-from .evidence import IMAGE, Document
+from .evidence import IMAGE, REFERENCE_ENTRY, Document
 from .intent import norm, relevance, terms
 from .lexicon import CONCEPTS
 from .reader import compact
@@ -192,11 +192,15 @@ def candidates(docs, query, keywords=()):
     weights = terms(query, CONCEPTS, keywords)
     for doc in docs:
         for b in doc.blocks:
-            if re.search(r"^(references|bibliography|参考文献)\b", b.heading, re.I):
+            if REFERENCE_ENTRY.match(b.text) or re.search(
+                r"^(references|bibliography|参考文献)\b", b.heading, re.I
+            ):
                 continue
             if not relevance(norm(b.text), weights):
                 continue
             for quote, part in fragments(doc, b):
+                if REFERENCE_ENTRY.match(part):
+                    continue
                 score = relevance(norm(part), weights)
                 if "<table" in quote.lower() and quote != part:
                     # A caption may name several variables; score the actual row first.
@@ -324,4 +328,10 @@ def locate(
         if ranked:
             result["read"] = dict(evidence_id=ranked[0][1]["id"])
         return result
+    # A convenience call must never displace a hit or change what fits.
+    for hit in out["hits"] + out.get("also", []):
+        hit["read"] = dict(evidence_id=hit["id"])
+        if len(compact(out)) > budget:
+            del hit["read"]
+            break
     return out

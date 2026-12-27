@@ -261,6 +261,48 @@ class Notes:
             ]
         return result
 
+    def with_keeps(self, result, budget=None):
+        """Decorate a finished page only. Never feed notes back into search or a model."""
+        items = result.get("items", [])
+        if not items or not hasattr(self.desk, "project_notes") or not self.file.is_file():
+            return result
+        parents = {r["parent"] for r in items}
+        hints = {}
+        try:
+            # Project databases also contain delegated reports. Read just the short question
+            # of the newest human keep for each matching paper, without opening any PDF.
+            with closing(
+                sqlite3.connect(self.file.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)
+            ) as db:
+                for parent, question, batch in db.execute(
+                    f"""SELECT json_extract(payload,'$.parent'), json_extract(payload,'$.question'), batch
+                    FROM notes WHERE json_valid(payload) AND number=1
+                    AND json_extract(payload,'$.audit.origin')='user'
+                    AND json_extract(payload,'$.note.basis')='conversation'
+                    AND json_extract(payload,'$.library')='users/0'
+                    AND json_extract(payload,'$.parent') IN ({",".join("?" for _ in parents)})
+                    ORDER BY created DESC, rowid DESC""",
+                    tuple(parents),
+                ):
+                    if parent not in hints and isinstance(question, str) and question.strip():
+                        title = " ".join(question.split())
+                        hints[parent] = dict(
+                            question=title if len(title) <= 48 else title[:47] + "…",
+                            open_note=dict(batch=batch),
+                        )
+        except (OSError, sqlite3.Error):
+            return result
+        if not hints:
+            return result
+        # Do not displace results, change pagination, or annotate cached candidates in place.
+        page = dict(result, items=list(items))
+        for i, item in enumerate(items):
+            if hint := hints.pop(item["parent"], None):
+                page["items"][i] = dict(item, keep=hint)
+                if budget is not None and len(compact(page)) > budget:
+                    page["items"][i] = item
+        return page
+
     def remember(self, parent, question, text, evidence_ids):
         if (
             not question.strip()
@@ -442,6 +484,11 @@ class Notes:
         ids = cited_ids(record)
         if not ids:
             return dict(status="no_cited_passage", short=record["short"])
-        return dict(
+        result = dict(
             via="原文回查", evidence=[by_key[k.split(".")[2]].resolve(k).material() for k in ids]
         )
+        if record.get("audit", {}).get("origin") == "user":
+            result.update(
+                via="共同留记", created=row[0], question=record["question"], text=record["short"]["text"]
+            )
+        return result
